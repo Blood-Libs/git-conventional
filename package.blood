@@ -1,0 +1,10 @@
+/// Pure Blood zero-allocation parser, validator, SemVer bump calculator,
+/// and canonical formatter for the Conventional Commits v1.0.0 specification.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "git_conventional"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,102 @@
+/// Owned parsing API (`parse_commit`, `parse_commit_bytes`, `CommitView.to_owned`,
+/// and batch owned parsers) built directly over the zero-allocation SIMD [[parse_commit_view]]
+/// engine.
+namespace git_conventional
+
+/// Convert a validated [[CommitView]] into an owned [[Commit]] by decoding its UTF-8 ranges.
+pub fn CommitView.to_owned(v: CommitView, data: [u8]) -> Commit fails { ParseError } {
+    let ty_str: str = v.type_range().to_str(data)?
+    let scope_opt: Option<Scope> = match v.scope_range() {
+        .Some(sr) => {
+            let sc: str = sr.to_str(data)?
+            .Some(Scope { raw: move sc })
+        },
+        .None => .None,
+    }
+    let desc_str: str = v.desc_range().to_str(data)?
+    let body_opt: Option<str> = match v.body_range() {
+        .Some(br) => {
+            let b: str = br.to_str(data)?
+            .Some(move b)
+        },
+        .None => .None,
+    }
+    let bdesc_opt: Option<str> = match v.breaking_desc_range() {
+        .Some(bdr) => {
+            let bd: str = bdr.to_str(data)?
+            .Some(move bd)
+        },
+        .None => .None,
+    }
+
+    let footers: Vec<Footer> = Vec.with_capacity<Footer>(v.footer_count())
+    let it: FooterIter = v.footers()
+    loop {
+        let .Some(fv) = it.next(data) else { break }
+        let tok: str = fv.token_range.to_str(data)?
+        let val: str = fv.value_range.to_str(data)?
+        footers.push(Footer {
+            token: FooterToken { raw: move tok },
+            separator: fv.separator,
+            value: move val,
+        })
+    }
+
+    Commit {
+        commit_type: CommitType { raw: move ty_str },
+        scope: move scope_opt,
+        bang: v.has_bang(),
+        description: move desc_str,
+        body: move body_opt,
+        breaking: v.is_breaking(),
+        breaking_description: move bdesc_opt,
+        footers: move footers,
+    }
+}
+
+/// Parse a Conventional Commit v1.0.0 message from a UTF-8 `str` into an owned [[Commit]].
+pub fn parse_commit(input: str) -> Commit fails { ParseError } {
+    let v: CommitView = parse_commit_view(input)?
+    v.to_owned(input)?
+}
+
+/// Parse a Conventional Commit v1.0.0 message from raw UTF-8 bytes into an owned [[Commit]].
+/// Validates UTF-8 before returning the owned commit.
+pub fn parse_commit_bytes(input: [u8]) -> Commit fails { ParseError } {
+    std.bytes.validate_utf8(input) catch {
+        std.Malformed { .. } => fail ParseError.with_span(.InvalidUtf8, Range.new(0u64, input.len()), 1u64),
+    }
+    let v: CommitView = parse_commit_view(input)?
+    v.to_owned(input)?
+}
+
+/// Parse all valid Conventional Commits from a NUL-delimited (`git log -z --format=%B`) stream,
+/// skipping non-conventional commits (such as merge commits) and returning valid owned commits
+/// in stream order.
+pub fn parse_commits_nul(data: [u8]) -> Vec<Commit> fails { ParseError } {
+    let out: Vec<Commit> = []
+    let it: DelimitedCommitIter = DelimitedCommitIter.nul()
+    loop {
+        let .Some(entry) = it.next(data) else { break }
+        if entry is .Valid { raw, commit } {
+            let msg: [u8] = raw.slice(data)
+            out.push(commit.to_owned(msg)?)
+        }
+    }
+    out
+}
+
+/// Parse all valid Conventional Commits from a `u32 LE` length-prefixed stream,
+/// skipping non-conventional commits while failing on truncated framing.
+pub fn parse_commits_length_prefixed(data: [u8]) -> Vec<Commit> fails { ParseError } {
+    let out: Vec<Commit> = []
+    let it: LengthPrefixedCommitIter = LengthPrefixedCommitIter.new()
+    loop {
+        let .Some(entry) = it.next(data)? else { break }
+        if entry is .Valid { raw, commit } {
+            let msg: [u8] = raw.slice(data)
+            out.push(commit.to_owned(msg)?)
+        }
+    }
+    out
+}

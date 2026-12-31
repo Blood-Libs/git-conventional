@@ -1,0 +1,245 @@
+/// Semantic Versioning (SemVer 2.0.0) version bump calculation over single
+/// Conventional Commits and commit sequences (`BumpLevel`, `BumpPolicy`,
+/// `compute_bump`, and zero-allocation stream bump aggregation).
+namespace git_conventional
+
+/// SemVer 2.0.0 release bump level derived from one or more Conventional Commits.
+@derive(Copy, Eq, Show)
+pub enum BumpLevel {
+    /// No version bump required (e.g. `docs`, `chore`, `ci`, `test`, `style`, `refactor`, `build`).
+    None
+    /// Patch version increment (`0.0.X`), e.g. `fix`.
+    Patch
+    /// Minor version increment (`0.X.0`), e.g. `feat`.
+    Minor
+    /// Major version increment (`X.0.0`), e.g. breaking change (`!` or `BREAKING CHANGE` footer).
+    Major
+}
+
+/// Return the numeric precedence rank of `level` (`None=0`, `Patch=1`, `Minor=2`, `Major=3`).
+@inline(always)
+pub fn BumpLevel.rank(level: BumpLevel) -> u8 {
+    match level {
+        .None => 0u8,
+        .Patch => 1u8,
+        .Minor => 2u8,
+        .Major => 3u8,
+    }
+}
+
+/// Return the higher-precedence bump level of `a` and `b`.
+@inline(always)
+pub fn BumpLevel.max(a: BumpLevel, b: BumpLevel) -> BumpLevel {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+/// Return the lowercase canonical string (`"none"`, `"patch"`, `"minor"`, `"major"`).
+pub fn BumpLevel.as_str(level: BumpLevel) -> str {
+    match level {
+        .None => "none",
+        .Patch => "patch",
+        .Minor => "minor",
+        .Major => "major",
+    }
+}
+
+/// Policy controlling how commit types and breaking changes map to [[BumpLevel]].
+@derive(Copy, Eq, Show)
+pub struct BumpPolicy {
+    /// When `true`, `perf` triggers a `Patch` bump (popular in release-please / conventional-changelog).
+    pub bump_patch_on_perf: bool
+    /// When `true`, `revert` triggers a `Patch` bump.
+    pub bump_patch_on_revert: bool
+    /// SemVer 0.x mode: breaking changes map to `Minor` and `feat` maps to `Patch`.
+    pub pre_1_0: bool
+}
+
+/// Strict Conventional Commits v1.0.0 specification policy:
+/// breaking -> `Major`, `feat` -> `Minor`, `fix` -> `Patch`, all other types -> `None`.
+@inline
+pub fn BumpPolicy.strict_spec() -> BumpPolicy {
+    BumpPolicy {
+        bump_patch_on_perf: false,
+        bump_patch_on_revert: false,
+        pre_1_0: false,
+    }
+}
+
+/// Extended release-automation policy (`perf` and `revert` also trigger `Patch`).
+@inline
+pub fn BumpPolicy.extended() -> BumpPolicy {
+    BumpPolicy {
+        bump_patch_on_perf: true,
+        bump_patch_on_revert: true,
+        pre_1_0: false,
+    }
+}
+
+/// Pre-1.0 (`0.y.z`) SemVer policy where breaking changes bump `Minor` and `feat` bumps `Patch`.
+@inline
+pub fn BumpPolicy.pre_1_0() -> BumpPolicy {
+    BumpPolicy {
+        bump_patch_on_perf: false,
+        bump_patch_on_revert: false,
+        pre_1_0: true,
+    }
+}
+
+/// Compute the [[BumpLevel]] for a classified commit kind + breaking flag under `policy`.
+@inline
+priv fn classify_bump(kind: CommitTypeKind, breaking: bool, policy: BumpPolicy) -> BumpLevel {
+    if breaking {
+        return if policy.pre_1_0 { .Minor } else { .Major }
+    }
+    match kind {
+        .Feat => if policy.pre_1_0 { .Patch } else { .Minor },
+        .Fix => .Patch,
+        .Perf => if policy.bump_patch_on_perf { .Patch } else { .None },
+        .Revert => if policy.bump_patch_on_revert { .Patch } else { .None },
+        .Build | .Chore | .Ci | .Docs | .Refactor | .Style | .Test | .Custom => .None,
+    }
+}
+
+/// Compute the strict Conventional Commits v1.0.0 [[BumpLevel]] of a zero-alloc [[CommitView]].
+@inline
+pub fn commit_view_bump(v: CommitView, data: [u8]) -> BumpLevel {
+    classify_bump(v.type_kind(data), v.is_breaking(), BumpPolicy.strict_spec())
+}
+
+/// Compute the [[BumpLevel]] of a zero-alloc [[CommitView]] under a custom [[BumpPolicy]].
+@inline
+pub fn commit_view_bump_with(v: CommitView, data: [u8], policy: BumpPolicy) -> BumpLevel {
+    classify_bump(v.type_kind(data), v.is_breaking(), policy)
+}
+
+/// Convenience method returning the strict [[BumpLevel]] directly on [[CommitView]].
+@inline
+pub fn CommitView.bump_level(v: CommitView, data: [u8]) -> BumpLevel {
+    commit_view_bump(v, data)
+}
+
+/// Compute the strict Conventional Commits v1.0.0 [[BumpLevel]] of an owned [[Commit]].
+@inline
+pub fn commit_bump(c: Commit) -> BumpLevel {
+    classify_bump(c.type_kind(), c.breaking, BumpPolicy.strict_spec())
+}
+
+/// Compute the [[BumpLevel]] of an owned [[Commit]] under a custom [[BumpPolicy]].
+@inline
+pub fn commit_bump_with(c: Commit, policy: BumpPolicy) -> BumpLevel {
+    classify_bump(c.type_kind(), c.breaking, policy)
+}
+
+/// Convenience method returning the strict [[BumpLevel]] directly on [[Commit]].
+@inline
+pub fn Commit.bump_level(c: Commit) -> BumpLevel {
+    commit_bump(c)
+}
+
+/// Compute the aggregate SemVer [[BumpLevel]] across a slice of owned [[Commit]]s
+/// using the strict Conventional Commits v1.0.0 policy.
+pub fn compute_bump(commits: [Commit]) -> BumpLevel {
+    compute_bump_with(commits, BumpPolicy.strict_spec())
+}
+
+/// Compute the aggregate SemVer [[BumpLevel]] across a slice of owned [[Commit]]s
+/// using a custom [[BumpPolicy]]. Short-circuits once maximum bump is reached.
+pub fn compute_bump_with(commits: [Commit], policy: BumpPolicy) -> BumpLevel {
+    let max_possible: BumpLevel = if policy.pre_1_0 { .Minor } else { .Major }
+    let acc: BumpLevel = .None
+    let i: u64 = 0u64
+    let n: u64 = commits.len()
+    while i < n {
+        let lvl: BumpLevel = classify_bump(commits[i].type_kind(), commits[i].breaking, policy)
+        acc = BumpLevel.max(acc, lvl)
+        if acc == max_possible {
+            return acc
+        }
+        i += 1u64
+    }
+    acc
+}
+
+/// Compute the aggregate SemVer [[BumpLevel]] directly over raw commit message strings
+/// with **0 heap allocations** (non-conventional messages are ignored).
+pub fn compute_bump_from_messages(messages: [str], policy: BumpPolicy) -> BumpLevel {
+    let max_possible: BumpLevel = if policy.pre_1_0 { .Minor } else { .Major }
+    let acc: BumpLevel = .None
+    let i: u64 = 0u64
+    let n: u64 = messages.len()
+    while i < n {
+        let msg: [u8] = messages[i]
+        let parsed: Option<CommitView> = try { .Some(parse_commit_view(msg)?) } catch { ParseError { .. } => .None }
+        if parsed is .Some(v) {
+            let lvl: BumpLevel = classify_bump(v.type_kind(msg), v.is_breaking(), policy)
+            acc = BumpLevel.max(acc, lvl)
+            if acc == max_possible {
+                return acc
+            }
+        }
+        i += 1u64
+    }
+    acc
+}
+
+/// Zero-allocation summary produced by [[compute_bump_from_stream]].
+@derive(Copy, Eq, Show)
+pub struct StreamBumpSummary {
+    /// Highest SemVer bump level across all valid commits in the stream.
+    pub bump: BumpLevel
+    /// Number of valid Conventional Commits encountered.
+    pub valid_count: u64
+    /// Number of invalid / non-conventional commit messages encountered.
+    pub invalid_count: u64
+    /// Number of breaking commits encountered.
+    pub breaking_count: u64
+    /// Number of `feat` commits encountered.
+    pub feat_count: u64
+    /// Number of `fix` commits encountered.
+    pub fix_count: u64
+}
+
+/// Scan an entire `u32 LE` length-prefixed commit stream with **0 heap allocations** and
+/// compute its aggregate [[StreamBumpSummary]].
+pub fn compute_bump_from_stream(data: [u8], policy: BumpPolicy) -> StreamBumpSummary fails { ParseError } {
+    let it: LengthPrefixedCommitIter = LengthPrefixedCommitIter.new()
+    let bump: BumpLevel = .None
+    let valid_count: u64 = 0u64
+    let invalid_count: u64 = 0u64
+    let breaking_count: u64 = 0u64
+    let feat_count: u64 = 0u64
+    let fix_count: u64 = 0u64
+
+    loop {
+        let .Some(entry) = it.next(data)? else { break }
+        match entry {
+            .Invalid { .. } => {
+                invalid_count += 1u64
+            },
+            .Valid { raw, commit } => {
+                valid_count += 1u64
+                let msg: [u8] = raw.slice(data)
+                let kind: CommitTypeKind = commit.type_kind(msg)
+                if commit.is_breaking() {
+                    breaking_count += 1u64
+                }
+                if kind == .Feat {
+                    feat_count += 1u64
+                } else if kind == .Fix {
+                    fix_count += 1u64
+                }
+                let lvl: BumpLevel = classify_bump(kind, commit.is_breaking(), policy)
+                bump = BumpLevel.max(bump, lvl)
+            },
+        }
+    }
+
+    StreamBumpSummary {
+        bump: bump,
+        valid_count: valid_count,
+        invalid_count: invalid_count,
+        breaking_count: breaking_count,
+        feat_count: feat_count,
+        fix_count: fix_count,
+    }
+}

@@ -1,0 +1,538 @@
+/// Comprehensive parser & validator test suite porting all test cases from
+/// upstream `git-conventional 1.1.0` (`commit.rs`, `parser.rs`, `lib.rs` doctest)
+/// plus Conventional Commits v1.0.0 edge cases and zero-alloc stream tests.
+namespace git_conventional
+
+// ---------------------------------------------------------------------------
+// 1. Upstream `git-conventional 1.1.0` `commit.rs` & `lib.rs` Tests
+// ---------------------------------------------------------------------------
+
+test "upstream_lib_doctest_example" {
+    let message: str = "docs(example)!: add tested usage example\n\nThis example is tested using Rust's doctest capabilities. Having this\nexample helps people understand how to use the parser.\n\nBREAKING CHANGE: Going from nothing to something, meaning anyone doing\nnothing before suddenly has something to do. That sounds like a change\nin your break.\n\nCo-Authored-By: Lisa Simpson <lisa@simpsons.fam>\nCloses #12\n"
+    let c: Commit = parse_commit(message)?
+
+    assert c.commit_type == DOCS
+    assert c.commit_type.eq_str("docs")
+    assert c.scope == .Some(Scope.new_unchecked("example"))
+    assert c.description == "add tested usage example"
+    let .Some(b) = c.body else { assert false; return }
+    assert b.contains("helps people understand")
+    assert c.is_breaking()
+    assert c.has_bang()
+    assert c.footers.len() == 3u64
+    assert c.footers[0].token.eq_str("BREAKING CHANGE")
+    assert c.footers[0].value.contains("That sounds like a change")
+    assert c.footers[1].token.eq_str("Co-Authored-By")
+    assert c.footers[1].separator == .ColonSpace
+    assert c.footers[1].value == "Lisa Simpson <lisa@simpsons.fam>"
+    assert c.footers[2].token.eq_str("Closes")
+    assert c.footers[2].separator == .SpaceHash
+    assert c.footers[2].separator.as_raw_str() == " #"
+    assert c.footers[2].value == "12"
+}
+
+test "upstream_valid_simple_commit_and_readme_example" {
+    let c1: Commit = parse_commit("type(my scope): hello world")?
+    assert c1.commit_type.eq_str("type")
+    assert c1.scope == .Some(Scope.new_unchecked("my scope"))
+    assert c1.description == "hello world"
+    assert c1.body is .None
+    assert !c1.is_breaking()
+    assert c1.footers.is_empty()
+
+    let c2: Commit = parse_commit("feat(conventional commit): this is it!")?
+    assert c2.commit_type == FEAT
+    assert c2.scope == .Some(Scope.new_unchecked("conventional commit"))
+    assert c2.description == "this is it!"
+    assert c2.body is .None
+}
+
+test "upstream_trailing_newlines_without_body" {
+    let c1: Commit = parse_commit("type(my scope): hello world\n\n\n")?
+    assert c1.commit_type.eq_str("type")
+    assert c1.scope == .Some(Scope.new_unchecked("my scope"))
+    assert c1.description == "hello world"
+    assert c1.body is .None
+
+    let cases: [str; 3] = [
+        "type: hello world\n",
+        "type: hello world\n\n",
+        "type: hello world\n\n\n",
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let c: Commit = parse_commit(cases[i])?
+        assert c.commit_type.eq_str("type")
+        assert c.scope is .None
+        assert c.description == "hello world"
+        assert c.body is .None
+        i += 1u64
+    }
+}
+
+test "upstream_parenthetical_and_issue_12_cases" {
+    let c0: Commit = parse_commit("type: hello world (#1)")?
+    assert c0.commit_type.eq_str("type")
+    assert c0.scope is .None
+    assert c0.description == "hello world (#1)"
+
+    let c1: Commit = parse_commit("chore: add .hello.txt (#1)\n\n")?
+    assert c1.commit_type == CHORE
+    assert c1.scope is .None
+    assert c1.description == "add .hello.txt (#1)"
+
+    let c2: Commit = parse_commit("refactor: use fewer lines (#3)\n\n")?
+    assert c2.commit_type == REFACTOR
+    assert c2.scope is .None
+    assert c2.description == "use fewer lines (#3)"
+}
+
+test "upstream_multiline_description_fails_invalid_body" {
+    let msg: str = "chore: Automate fastlane when a file in the fastlane directory is\nchanged (hopefully)"
+    let kind: Option<ErrorKind> = try {
+        let _ = parse_commit_view(msg)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind),
+    }
+    assert kind == .Some(.InvalidBody)
+}
+
+test "upstream_breaking_change_variants" {
+    // 1. Bang only
+    let c1: Commit = parse_commit("feat!: this is a breaking change")?
+    assert c1.commit_type == FEAT
+    assert c1.is_breaking()
+    assert c1.has_bang()
+    assert c1.breaking_description == .Some("this is a breaking change")
+
+    // 2. BREAKING CHANGE footer
+    let c2: Commit = parse_commit("feat: message\n\nBREAKING CHANGE: breaking change")?
+    assert c2.commit_type == FEAT
+    assert c2.footers.len() == 1u64
+    assert c2.footers[0].value == "breaking change"
+    assert c2.is_breaking()
+    assert !c2.has_bang()
+    assert c2.breaking_description == .Some("breaking change")
+
+    // 3. BREAKING-CHANGE footer
+    let c3: Commit = parse_commit("fix: message\n\nBREAKING-CHANGE: it's broken")?
+    assert c3.commit_type == FIX
+    assert c3.footers.len() == 1u64
+    assert c3.footers[0].value == "it's broken"
+    assert c3.is_breaking()
+    assert c3.breaking_description == .Some("it's broken")
+
+    // 4. Both `!` AND `BREAKING CHANGE:` footer -> footer value wins for breaking_description
+    let c4: Commit = parse_commit("feat(api)!: drop v1 endpoints\n\nBREAKING CHANGE: migrate to /v2")?
+    assert c4.is_breaking()
+    assert c4.has_bang()
+    assert c4.breaking_description == .Some("migrate to /v2")
+
+    // 5. Multiple breaking footers -> FIRST one wins for breaking_description
+    let c5: Commit = parse_commit("feat: multi\n\nBREAKING CHANGE: first reason\nBREAKING-CHANGE: second reason")?
+    assert c5.is_breaking()
+    assert c5.breaking_description == .Some("first reason")
+    assert c5.footers.len() == 2u64
+
+    // 6. Lowercase `breaking-change:` footer does NOT trigger commit.breaking() (exact upstream parity)
+    let c6: Commit = parse_commit("feat: non-breaking lowercase\n\nbreaking-change: not uppercase")?
+    assert !c6.is_breaking()
+    assert c6.breaking_description is .None
+    assert c6.footers.len() == 1u64
+    // FooterToken.is_breaking() is case-insensitive like upstream UniCase
+    assert c6.footers[0].is_breaking()
+    assert !c6.footers[0].token.is_breaking_exact()
+}
+
+test "upstream_conjoined_footer" {
+    let c: Commit = parse_commit("fix(example): fix keepachangelog config example\n\nFixes: #123, #124, #125")?
+    assert c.commit_type == FIX
+    assert c.body is .None
+    assert c.footers.len() == 1u64
+    assert c.footers[0].token.eq_str("Fixes")
+    assert c.footers[0].separator == .ColonSpace
+    assert c.footers[0].value == "#123, #124, #125"
+}
+
+test "upstream_windows_crlf_and_extra_line_endings" {
+    let c1: Commit = parse_commit("feat: thing\r\n\r\nbody\r\n\r\ncloses #1234\r\n\r\n\r\nBREAKING CHANGE: something broke\r\n\r\n")?
+    assert c1.body == .Some("body")
+    assert c1.footers.len() == 2u64
+    assert c1.footers[0].token.eq_str("closes")
+    assert c1.footers[0].separator == .SpaceHash
+    assert c1.footers[0].value == "1234"
+    assert c1.footers[1].token.eq_str("BREAKING CHANGE")
+    assert c1.footers[1].separator == .ColonSpace
+    assert c1.footers[1].value == "something broke"
+    assert c1.breaking_description == .Some("something broke")
+
+    let c2: Commit = parse_commit("feat: thing\n\n\n\n\nbody\n\n\n\n\ncloses #1234\n\n\n\n\n\nBREAKING CHANGE: something broke\n\n\n\n")?
+    assert c2.body == .Some("body")
+    assert c2.footers.len() == 2u64
+    assert c2.footers[0].value == "1234"
+    assert c2.footers[1].value == "something broke"
+    assert c2.breaking_description == .Some("something broke")
+}
+
+test "upstream_fake_footer_inside_body_paragraph" {
+    let msg: str = "fix: something something\n\nFirst line of the body\nIMPORTANT: Please see something else for details.\nAnother line here.\n"
+    let c: Commit = parse_commit(msg)?
+    assert c.commit_type == FIX
+    assert c.scope is .None
+    assert c.description == "something something"
+    assert c.body == .Some("First line of the body\nIMPORTANT: Please see something else for details.\nAnother line here.")
+    assert c.footers.is_empty()
+}
+
+test "upstream_valid_complex_commit" {
+    let msg: str = "chore: improve changelog readability\n\nChange date notation from YYYY-MM-DD to YYYY.MM.DD to make it a tiny bit\neasier to parse while reading.\n\nBREAKING CHANGE: Just kidding!\n"
+    let c: Commit = parse_commit(msg)?
+    assert c.commit_type == CHORE
+    assert c.scope is .None
+    assert c.description == "improve changelog readability"
+    assert c.body == .Some("Change date notation from YYYY-MM-DD to YYYY.MM.DD to make it a tiny bit\neasier to parse while reading.")
+    assert c.footers.len() == 1u64
+    assert c.footers[0].value == "Just kidding!"
+    assert c.is_breaking()
+    assert c.breaking_description == .Some("Just kidding!")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Upstream `git-conventional 1.1.0` `parser.rs` Matrix Tests
+// ---------------------------------------------------------------------------
+
+test "upstream_type_and_scope_standalone_validation" {
+    // Valid types
+    assert validate_type("foo")
+    assert validate_type("Foo")
+    assert validate_type("FOO")
+    assert validate_type("fOO")
+    assert validate_type("foo2bar")
+    assert validate_type("foo-bar")
+    assert validate_type("foo_bar")
+    assert validate_type("🚀")
+
+    // Invalid types
+    assert !validate_type("")
+    assert !validate_type(" ")
+    assert !validate_type("  ")
+    assert !validate_type(")")
+    assert !validate_type("(")
+    assert !validate_type(" feat")
+    assert !validate_type("feat ")
+    assert !validate_type("foo:bar")
+    assert !validate_type("foo!")
+    assert !validate_type("foo\nbar")
+
+    // Valid scopes
+    assert validate_scope("foo")
+    assert validate_scope("Foo")
+    assert validate_scope("foo bar")
+    assert validate_scope("foo-bar")
+    assert validate_scope("x86")
+    assert validate_scope("pkg/core:v2!")
+
+    // Invalid scopes
+    assert !validate_scope("")
+    assert !validate_scope(")")
+    assert !validate_scope("(")
+    assert !validate_scope("a(b)")
+    assert !validate_scope("a\nb")
+    assert !validate_scope("a\rb")
+
+    // Valid & invalid footer tokens
+    assert validate_footer_token("BREAKING CHANGE")
+    assert validate_footer_token("BREAKING-CHANGE")
+    assert validate_footer_token("Reviewed-by")
+    assert validate_footer_token("Co-authored-by")
+    assert !validate_footer_token("")
+    assert !validate_footer_token("breaking change")
+    assert !validate_footer_token("BREAKING CHANGEfoo")
+    assert !validate_footer_token("Foo Bar")
+}
+
+test "upstream_summary_valid_and_invalid_matrix" {
+    // Valid summaries
+    let v1: Commit = parse_commit("foo: bar")?
+    assert v1.commit_type.eq_str("foo") && v1.scope is .None && !v1.is_breaking() && v1.description == "bar"
+
+    let v2: Commit = parse_commit("foo(bar): baz")?
+    assert v2.commit_type.eq_str("foo") && v2.scope == .Some(Scope.new_unchecked("bar")) && v2.description == "baz"
+
+    let v3: Commit = parse_commit("foo(bar):     baz")?
+    assert v3.description == "baz"
+
+    let v4: Commit = parse_commit("foo(bar-baz): qux")?
+    assert v4.scope == .Some(Scope.new_unchecked("bar-baz")) && v4.description == "qux"
+
+    let v5: Commit = parse_commit("foo!: bar")?
+    assert v5.is_breaking() && v5.description == "bar"
+
+    let v6: Commit = parse_commit("foo:bar")?
+    assert v6.description == "bar"
+
+    // Invalid summaries (all 18 upstream negative cases)
+    let invalids: [str; 18] = [
+        "",
+        " ",
+        "  ",
+        "foo",
+        "foo bar",
+        "foo : bar",
+        "foo bar: baz",
+        "foo(: bar",
+        "foo): bar",
+        "foo(): bar",
+        "foo(bar)",
+        "foo(bar):",
+        "foo(bar): ",
+        "foo(bar):  ",
+        "foo(bar) :baz",
+        "foo(bar) : baz",
+        "foo (bar): baz",
+        "foo bar(baz): qux",
+    ]
+    let i: u64 = 0u64
+    while i < 18u64 {
+        let failed: bool = try {
+            let _ = parse_commit_view(invalids[i])?
+            false
+        } catch {
+            ParseError { .. } => true,
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+test "upstream_error_kinds_and_positions" {
+    let e_empty: ParseError = try { let _ = parse_commit_view("")?; ParseError.new(.InvalidFormat, 0u64, 0u64) } catch { err => err }
+    assert e_empty.kind == .MissingType
+    assert e_empty.offset == 0u64
+    assert e_empty.line == 1u64
+
+    let e_hello: ParseError = try { let _ = parse_commit_view("Hello World")?; ParseError.new(.InvalidFormat, 0u64, 0u64) } catch { err => err }
+    assert e_hello.kind == .MissingType
+
+    let e_fix_no_colon: ParseError = try { let _ = parse_commit_view("fix Improved error messages\n")?; ParseError.new(.InvalidFormat, 0u64, 0u64) } catch { err => err }
+    assert e_fix_no_colon.kind == .MissingType
+
+    let e_empty_scope: ParseError = try { let _ = parse_commit_view("feat(): desc")?; ParseError.new(.InvalidFormat, 0u64, 0u64) } catch { err => err }
+    assert e_empty_scope.kind == .InvalidScope
+    assert e_empty_scope.offset == 4u64
+
+    let e_missing_desc: ParseError = try { let _ = parse_commit_view("feat(ui):   ")?; ParseError.new(.InvalidFormat, 0u64, 0u64) } catch { err => err }
+    assert e_missing_desc.kind == .MissingDescription
+
+    let e_bad_body: ParseError = try { let _ = parse_commit_view("feat: line1\nline2")?; ParseError.new(.InvalidFormat, 0u64, 0u64) } catch { err => err }
+    assert e_bad_body.kind == .InvalidBody
+    assert e_bad_body.line == 2u64
+
+    let e_empty_footer: ParseError = try { let _ = parse_commit_view("feat: ok\n\nReviewed-by: ")?; ParseError.new(.InvalidFormat, 0u64, 0u64) } catch { err => err }
+    assert e_empty_footer.kind == .InvalidFooter
+    assert e_empty_footer.line == 3u64
+}
+
+test "upstream_body_indented_code_emoji_and_footer_boundaries" {
+    let c1: Commit = parse_commit("feat: code\n\n    code block")?
+    assert c1.body == .Some("    code block")
+
+    let c2: Commit = parse_commit("feat: dance\n\n💃🏽")?
+    assert c2.body == .Some("💃🏽")
+    assert c2.footers.is_empty()
+
+    let c3: Commit = parse_commit("feat: multi\n\nfoo\nbar\n\nbaz")?
+    assert c3.body == .Some("foo\nbar\n\nbaz")
+    assert c3.footers.is_empty()
+
+    let c4: Commit = parse_commit("feat: split\n\nfoo\n\nMy-Footer #bar")?
+    assert c4.body == .Some("foo")
+    assert c4.footers.len() == 1u64
+    assert c4.footers[0].token.eq_str("My-Footer")
+    assert c4.footers[0].separator == .SpaceHash
+    assert c4.footers[0].value == "bar"
+}
+
+test "upstream_footer_negative_cases" {
+    let bad_footers: [str; 8] = [
+        "feat: a\n\nfoo:",
+        "feat: a\n\nfoo: ",
+        "feat: a\n\nfoo #",
+        "feat: a\n\nfoo # ",
+        "feat: a\n\nBREAKING CHANGE:",
+        "feat: a\n\nBREAKING CHANGE:   \n\n",
+        "feat: a\n\nFoo-Bar: ",
+        "feat: a\n\nReviewed-by: Alice\nCloses #",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let failed: bool = try {
+            let _ = parse_commit_view(bad_footers[i])?
+            false
+        } catch {
+            ParseError { .. } => true,
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Additional Conventional Commits v1.0.0 Edge Cases
+// ---------------------------------------------------------------------------
+
+test "multi_paragraph_body_and_folded_multiline_footers" {
+    let msg: str = "refactor(storage/wal): compact segment index headers\n\nParagraph one explains why the previous header layout wasted 16 bytes\nper block on 64-bit platforms.\n\nParagraph two documents the migration path and notes that\nINTERNAL-NOTE: inline lines without a prior blank line remain in body.\n\nParagraph three closes out the design rationale.\n\nReviewed-by: Ada Lovelace <ada@example.org>\nBREAKING CHANGE: On-disk WAL format bumped from v2 to v3.\n  Existing v2 journals must be drained cleanly before upgrade,\n  or converted using the offline migration tool.\nRefs #4812\nCo-authored-by: Grace Hopper <grace@example.org>\n"
+    let c: Commit = parse_commit(msg)?
+    assert c.commit_type == REFACTOR
+    assert c.scope == .Some(Scope.new_unchecked("storage/wal"))
+    assert c.is_breaking()
+    assert !c.has_bang()
+    let .Some(b) = c.body else { assert false; return }
+    assert b.contains("Paragraph one")
+    assert b.contains("INTERNAL-NOTE: inline lines")
+    assert b.contains("Paragraph three")
+    assert c.footers.len() == 4u64
+    assert c.footers[0].token.eq_str("Reviewed-by")
+    assert c.footers[1].token.eq_str("BREAKING CHANGE")
+    assert c.footers[1].value.contains("offline migration tool.")
+    assert c.footers[2].token.eq_str("Refs")
+    assert c.footers[2].separator == .SpaceHash
+    assert c.footers[2].value == "4812"
+    assert c.footers[3].token.eq_str("Co-authored-by")
+    assert c.breaking_description == .Some(c.footers[1].value.clone())
+    assert c.find_footer("reviewed-by") is .Some(_)
+    assert c.find_footer("nonexistent") is .None
+}
+
+test "whitespace_only_line_separating_body_from_footer" {
+    let msg: str = "fix(parser): tolerate spaces on blank separator line\n\nFirst body paragraph.\n   \t  \nSigned-off-by: Dev <dev@example.com>\n"
+    let c: Commit = parse_commit(msg)?
+    assert c.body == .Some("First body paragraph.")
+    assert c.footers.len() == 1u64
+    assert c.footers[0].token.eq_str("Signed-off-by")
+    assert c.footers[0].value == "Dev <dev@example.com>"
+}
+
+test "unicode_whitespace_and_multibyte_utf8_components" {
+    // Non-breaking space (U+00A0 = C2 A0) and ideographic space (U+3000 = E3 80 80) after `:`
+    let msg1: str = "feat(i18n/日本語):\u{00A0}\u{3000}suporte a acentuação e emoji 🚀\n\nCorpo com café e naïve.\u{00A0}\n\nAcked-by:\u{00A0}José <jose@example.com>\u{3000}\n"
+    let c1: Commit = parse_commit(msg1)?
+    assert c1.commit_type == FEAT
+    assert c1.scope == .Some(Scope.new_unchecked("i18n/日本語"))
+    assert c1.description == "suporte a acentuação e emoji 🚀"
+    assert c1.body == .Some("Corpo com café e naïve.")
+    assert c1.footers.len() == 1u64
+    assert c1.footers[0].value == "José <jose@example.com>"
+
+    // NBSP inside <type> terminates <type> and fails MissingType
+    let nbsp_in_type: bool = try {
+        let _ = parse_commit_view("feat\u{00A0}: nope")?
+        false
+    } catch {
+        ParseError { kind, .. } => kind == .MissingType,
+    }
+    assert nbsp_in_type
+}
+
+test "case_insensitive_types_scopes_and_tokens" {
+    let c: Commit = parse_commit("FEAT(Core-API): Add HTTP/3 Support\n\nreviewed-by: Alice")?
+    assert c.commit_type == FEAT
+    assert c.commit_type.as_str() == "FEAT"
+    assert c.type_kind() == .Feat
+    assert c.scope == .Some(Scope.new_unchecked("core-api"))
+    assert c.footers[0].token == FooterToken.new_unchecked("Reviewed-By")
+
+    // Parse standalone validated wrappers
+    let t: CommitType = CommitType.parse("PeRf")?
+    assert t == PERF
+    assert t.kind() == .Perf
+    let sc: Scope = Scope.parse("CLI/Parser")?
+    assert sc.eq_str("cli/parser")
+    let ft: FooterToken = FooterToken.parse("BREAKING CHANGE")?
+    assert ft.is_breaking()
+    assert ft.is_breaking_exact()
+    let sep1: FooterSeparator = FooterSeparator.parse(":")?
+    let sep2: FooterSeparator = FooterSeparator.parse(": ")?
+    let sep3: FooterSeparator = FooterSeparator.parse(" #")?
+    assert sep1 == .ColonSpace && sep2 == .ColonSpace && sep3 == .SpaceHash
+}
+
+test "bare_cr_rejected_and_invalid_utf8_rejected_in_bytes_api" {
+    // Bare CR at end of summary is rejected (matches winnow::ascii::line_ending)
+    let cr_err: Option<ErrorKind> = try {
+        let _ = parse_commit_view("feat: hello\r")?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind),
+    }
+    assert cr_err == .Some(.InvalidFormat)
+
+    // Invalid UTF-8 rejected cleanly by parse_commit_bytes
+    let bad_utf8: [u8; 9] = [0x66u8, 0x65u8, 0x61u8, 0x74u8, 0x3Au8, 0x20u8, 0xFFu8, 0xFEu8, 0x21u8]
+    let utf8_err: Option<ErrorKind> = try {
+        let _ = parse_commit_bytes(bad_utf8)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind),
+    }
+    assert utf8_err == .Some(.InvalidUtf8)
+}
+
+test "batch_stream_length_prefixed_and_nul_delimited" {
+    // Build a u32 LE length-prefixed stream with 3 valid + 1 invalid merge commit
+    let msgs: [str; 4] = [
+        "feat(cli): add json output",
+        "Merge pull request #42 from feature/branch",
+        "fix(net)!: reject weak TLS ciphers\n\nRefs #99",
+        "docs: update installation guide\n",
+    ]
+    let lp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let nul: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let m: str = msgs[i]
+        lp.push_u32_le(m.len().to_u32())
+        lp.push_str(m)
+        nul.push_str(m)
+        if i + 1u64 < 4u64 {
+            nul.push_byte(0x00u8)
+        }
+        i += 1u64
+    }
+
+    let valid_lp: Vec<Commit> = parse_commits_length_prefixed(lp.view_of())?
+    let valid_nul: Vec<Commit> = parse_commits_nul(nul.view_of())?
+    assert valid_lp.len() == 3u64
+    assert valid_nul.len() == 3u64
+    assert valid_lp[0].commit_type == FEAT
+    assert valid_lp[1].is_breaking()
+    assert valid_lp[1].footers.len() == 1u64
+    assert valid_lp[2].commit_type == DOCS
+    assert valid_lp == valid_nul
+}
+
+test "truncated_length_prefixed_stream_returns_error" {
+    // 2 trailing bytes (< 4)
+    let short_hdr: [u8; 2] = [0x01u8, 0x00u8]
+    let it1: LengthPrefixedCommitIter = LengthPrefixedCommitIter.new()
+    let e1: Option<ErrorKind> = try {
+        let _ = it1.next(short_hdr)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind),
+    }
+    assert e1 == .Some(.TruncatedStream)
+
+    // Header claims 20 bytes, only 3 bytes follow
+    let short_payload: [u8; 7] = [20u8, 0u8, 0u8, 0u8, 0x61u8, 0x62u8, 0x63u8]
+    let it2: LengthPrefixedCommitIter = LengthPrefixedCommitIter.new()
+    let e2: Option<ErrorKind> = try {
+        let _ = it2.next(short_payload)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind),
+    }
+    assert e2 == .Some(.TruncatedStream)
+}

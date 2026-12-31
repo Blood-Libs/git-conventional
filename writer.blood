@@ -1,0 +1,602 @@
+/// Canonical Conventional Commits v1.0.0 writer/formatter (`CommitWriter`,
+/// `format_commit`, `format_commit_into`, `format_commit_view_into`) and
+/// grouped Markdown changelog renderer (`render_changelog`, `render_changelog_with`).
+///
+/// Both `format_commit_into` and `format_commit_view_into` execute with
+/// **0 heap allocations** (verified under `@budget(max_heap_allocs: 0)`) and
+/// preserve round-trip parity (including explicit `!` markers, multi-paragraph
+/// bodies, `:` vs ` #` footer separators, and multi-line folded footers).
+namespace git_conventional
+
+/// Line ending style for formatted commits.
+@derive(Copy, Eq, Show)
+pub enum LineEnding {
+    /// Unix line feed (`\n`).
+    Lf
+    /// Windows CRLF (`\r\n`).
+    CrLf
+}
+
+/// Byte representation of a [[LineEnding]].
+@inline
+pub fn LineEnding.as_str(eol: LineEnding) -> str {
+    match eol {
+        .Lf => "\n",
+        .CrLf => "\r\n",
+    }
+}
+
+/// Options controlling canonical commit formatting.
+@derive(Copy, Eq, Show)
+pub struct FormatOptions {
+    /// Line ending sequence (`\n` by default).
+    pub line_ending: LineEnding
+    /// Emit a trailing line ending at the end of the formatted commit message (`false` by default).
+    pub trailing_newline: bool
+    /// Separate consecutive footers with a blank line (`false`: single newline between simple
+    /// footers, blank line automatically inserted after multi-line footers for clarity).
+    pub blank_line_between_footers: bool
+}
+
+/// Default canonical Conventional Commits v1.0.0 formatting options (LF, no trailing newline).
+@inline
+pub fn FormatOptions.default() -> FormatOptions {
+    FormatOptions {
+        line_ending: .Lf,
+        trailing_newline: false,
+        blank_line_between_footers: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Slice Buffer Helper
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn write_bytes_into(mut dst: [u8], pos: u64, src: [u8]) -> u64 fails { ParseError } {
+    let slen: u64 = src.len()
+    let cap: u64 = dst.len()
+    if slen > cap || pos > cap - slen {
+        fail ParseError.buffer_too_small(pos + slen, cap)
+    }
+    let i: u64 = 0u64
+    while i < slen {
+        dst[pos + i] = src[i]
+        i += 1u64
+    }
+    pos + slen
+}
+
+@inline(always)
+priv fn write_byte_into(mut dst: [u8], pos: u64, b: u8) -> u64 fails { ParseError } {
+    let cap: u64 = dst.len()
+    if pos >= cap {
+        fail ParseError.buffer_too_small(pos + 1u64, cap)
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+@inline(always)
+priv fn write_eol_into(mut dst: [u8], pos: u64, eol: LineEnding) -> u64 fails { ParseError } {
+    match eol {
+        .Lf => write_byte_into(mut dst, pos, 0x0Au8)?,
+        .CrLf => {
+            let p1: u64 = write_byte_into(mut dst, pos, 0x0Du8)?
+            write_byte_into(mut dst, p1, 0x0Au8)?
+        },
+    }
+}
+
+@inline(always)
+priv fn has_newline(bs: [u8]) -> bool {
+    std.bytes.find_byte(bs, 0u64, bs.len(), 0x0Au8) < bs.len()
+}
+
+/// Check whether `v` has at least one exact `BREAKING CHANGE` / `BREAKING-CHANGE` footer.
+@inline
+priv fn view_has_breaking_footer(v: CommitView, src: [u8]) -> bool {
+    let it: FooterIter = v.footers()
+    loop {
+        let .Some(fv) = it.next(src) else { break }
+        if fv.is_breaking_exact(src) {
+            return true
+        }
+    }
+    false
+}
+
+/// Check whether an owned [[Commit]] has at least one exact `BREAKING CHANGE` / `BREAKING-CHANGE` footer.
+@inline
+priv fn commit_has_breaking_footer(c: Commit) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = c.footers.len()
+    while i < n {
+        if c.footers[i].token.is_breaking_exact() {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Formatters (`format_commit_view_into`, `format_commit_into`)
+// ---------------------------------------------------------------------------
+
+/// Format a zero-copy [[CommitView]] into caller-supplied buffer `out` with **0 heap allocations**.
+/// Returns the number of bytes written.
+pub fn format_commit_view_into(
+    v: CommitView,
+    src: [u8],
+    opts: FormatOptions,
+    mut out: [u8],
+) -> u64 fails { ParseError } {
+    let pos: u64 = 0u64
+    pos = write_bytes_into(mut out, pos, v.commit_type(src))?
+
+    if v.scope(src) is .Some(sc_bs) {
+        pos = write_byte_into(mut out, pos, 0x28u8)?
+        pos = write_bytes_into(mut out, pos, sc_bs)?
+        pos = write_byte_into(mut out, pos, 0x29u8)?
+    }
+
+    let emit_bang: bool = v.has_bang() || (v.is_breaking() && !view_has_breaking_footer(v, src))
+    if emit_bang {
+        pos = write_byte_into(mut out, pos, 0x21u8)?
+    }
+
+    pos = write_byte_into(mut out, pos, 0x3Au8)?
+    pos = write_byte_into(mut out, pos, 0x20u8)?
+    pos = write_bytes_into(mut out, pos, v.description(src))?
+
+    if v.body(src) is .Some(body_bs) {
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        pos = write_bytes_into(mut out, pos, body_bs)?
+    }
+
+    if v.footer_count() > 0u64 {
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        let it: FooterIter = v.footers()
+        let first: bool = true
+        let prev_multiline: bool = false
+        loop {
+            let .Some(fv) = it.next(src) else { break }
+            if !first {
+                pos = write_eol_into(mut out, pos, opts.line_ending)?
+                if opts.blank_line_between_footers || prev_multiline {
+                    pos = write_eol_into(mut out, pos, opts.line_ending)?
+                }
+            }
+            pos = write_bytes_into(mut out, pos, fv.token(src))?
+            match fv.separator {
+                .ColonSpace => {
+                    pos = write_byte_into(mut out, pos, 0x3Au8)?
+                    pos = write_byte_into(mut out, pos, 0x20u8)?
+                },
+                .SpaceHash => {
+                    pos = write_byte_into(mut out, pos, 0x20u8)?
+                    pos = write_byte_into(mut out, pos, 0x23u8)?
+                },
+            }
+            let val_bs: [u8] = fv.value(src)
+            pos = write_bytes_into(mut out, pos, val_bs)?
+            prev_multiline = has_newline(val_bs)
+            first = false
+        }
+    }
+
+    if opts.trailing_newline {
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+    }
+    pos
+}
+
+/// Format an owned [[Commit]] into caller-supplied buffer `out` with **0 heap allocations**.
+/// Returns the number of bytes written.
+pub fn format_commit_into(c: Commit, opts: FormatOptions, mut out: [u8]) -> u64 fails { ParseError } {
+    let pos: u64 = 0u64
+    pos = write_bytes_into(mut out, pos, c.commit_type.raw)?
+
+    if c.scope is .Some(sc) {
+        pos = write_byte_into(mut out, pos, 0x28u8)?
+        pos = write_bytes_into(mut out, pos, sc.raw)?
+        pos = write_byte_into(mut out, pos, 0x29u8)?
+    }
+
+    let emit_bang: bool = c.bang || (c.breaking && !commit_has_breaking_footer(c))
+    if emit_bang {
+        pos = write_byte_into(mut out, pos, 0x21u8)?
+    }
+
+    pos = write_byte_into(mut out, pos, 0x3Au8)?
+    pos = write_byte_into(mut out, pos, 0x20u8)?
+    pos = write_bytes_into(mut out, pos, c.description)?
+
+    if c.body is .Some(b) {
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        pos = write_bytes_into(mut out, pos, b)?
+    }
+
+    let nf: u64 = c.footers.len()
+    if nf > 0u64 {
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+        let i: u64 = 0u64
+        let prev_multiline: bool = false
+        while i < nf {
+            if c.footers.get_view(i) is .Some(f) {
+                if i > 0u64 {
+                    pos = write_eol_into(mut out, pos, opts.line_ending)?
+                    if opts.blank_line_between_footers || prev_multiline {
+                        pos = write_eol_into(mut out, pos, opts.line_ending)?
+                    }
+                }
+                pos = write_bytes_into(mut out, pos, f.token.raw)?
+                match f.separator {
+                    .ColonSpace => {
+                        pos = write_byte_into(mut out, pos, 0x3Au8)?
+                        pos = write_byte_into(mut out, pos, 0x20u8)?
+                    },
+                    .SpaceHash => {
+                        pos = write_byte_into(mut out, pos, 0x20u8)?
+                        pos = write_byte_into(mut out, pos, 0x23u8)?
+                    },
+                }
+                pos = write_bytes_into(mut out, pos, f.value)?
+                prev_multiline = has_newline(f.value)
+            }
+            i += 1u64
+        }
+    }
+
+    if opts.trailing_newline {
+        pos = write_eol_into(mut out, pos, opts.line_ending)?
+    }
+    pos
+}
+
+// ---------------------------------------------------------------------------
+// Growing Buffer Writer (`CommitWriter`, `format_commit`, `format_commit_with`)
+// ---------------------------------------------------------------------------
+
+/// Accumulating canonical writer for Conventional Commits v1.0.0 messages.
+pub struct CommitWriter {
+    pub buf: std.bytes.Bytes
+    pub opts: FormatOptions
+    pub has_header: bool
+    pub has_body: bool
+    pub footer_count: u64
+    pub prev_footer_multiline: bool
+}
+
+/// Create a new [[CommitWriter]] with default formatting options.
+pub fn CommitWriter.new() -> CommitWriter {
+    CommitWriter.with_options(FormatOptions.default())
+}
+
+/// Create a new [[CommitWriter]] with custom [[FormatOptions]].
+pub fn CommitWriter.with_options(opts: FormatOptions) -> CommitWriter {
+    CommitWriter {
+        buf: std.bytes.Bytes.new(),
+        opts: opts,
+        has_header: false,
+        has_body: false,
+        footer_count: 0u64,
+        prev_footer_multiline: false,
+    }
+}
+
+/// Push the configured line ending into `w.buf`.
+@inline
+priv fn push_eol(mut w: CommitWriter) {
+    w.buf.push_str(w.opts.line_ending.as_str())
+}
+
+/// Write a commit header (`type[(scope)][!]: description`) directly into `w`.
+pub fn CommitWriter.write_header(
+    mut w: CommitWriter,
+    commit_type: str,
+    scope: Option<str>,
+    bang: bool,
+    description: str,
+) {
+    w.buf.push_str(commit_type)
+    if scope is .Some(sc) {
+        w.buf.push_byte(0x28u8)
+        w.buf.push_str(sc)
+        w.buf.push_byte(0x29u8)
+    }
+    if bang {
+        w.buf.push_byte(0x21u8)
+    }
+    w.buf.push_str(": ")
+    w.buf.push_str(description)
+    w.has_header = true
+}
+
+/// Append a commit body preceded by a blank line.
+pub fn CommitWriter.write_body(mut w: CommitWriter, body: str) {
+    if w.has_header || w.has_body {
+        push_eol(mut w)
+        push_eol(mut w)
+    }
+    w.buf.push_str(body)
+    w.has_body = true
+}
+
+/// Append a single trailer footer (`Token: value` or `Token #value`).
+pub fn CommitWriter.write_footer(mut w: CommitWriter, token: str, sep: FooterSeparator, value: str) {
+    if w.footer_count == 0u64 {
+        if w.has_header || w.has_body {
+            push_eol(mut w)
+            push_eol(mut w)
+        }
+    } else {
+        push_eol(mut w)
+        if w.opts.blank_line_between_footers || w.prev_footer_multiline {
+            push_eol(mut w)
+        }
+    }
+    w.buf.push_str(token)
+    w.buf.push_str(sep.as_str())
+    w.buf.push_str(value)
+    w.footer_count += 1u64
+    w.prev_footer_multiline = has_newline(value)
+}
+
+/// Format an owned [[Commit]] into `w`.
+pub fn CommitWriter.write_commit(mut w: CommitWriter, c: Commit) {
+    let sc_opt: Option<str> = match c.scope {
+        .Some(sc) => .Some(sc.raw.clone()),
+        .None => .None,
+    }
+    let emit_bang: bool = c.bang || (c.breaking && !commit_has_breaking_footer(c))
+    w.write_header(c.commit_type.raw, sc_opt, emit_bang, c.description)
+    if c.body is .Some(b) {
+        w.write_body(b)
+    }
+    let i: u64 = 0u64
+    let nf: u64 = c.footers.len()
+    while i < nf {
+        if c.footers.get_view(i) is .Some(f) {
+            w.write_footer(f.token.raw, f.separator, f.value)
+        }
+        i += 1u64
+    }
+    if w.opts.trailing_newline {
+        push_eol(mut w)
+    }
+}
+
+/// Format a zero-copy [[CommitView]] into `w`.
+pub fn CommitWriter.write_commit_view(mut w: CommitWriter, v: CommitView, src: [u8]) {
+    w.buf.push_bytes(v.commit_type(src))
+    if v.scope(src) is .Some(sc_bs) {
+        w.buf.push_byte(0x28u8)
+        w.buf.push_bytes(sc_bs)
+        w.buf.push_byte(0x29u8)
+    }
+    let emit_bang: bool = v.has_bang() || (v.is_breaking() && !view_has_breaking_footer(v, src))
+    if emit_bang {
+        w.buf.push_byte(0x21u8)
+    }
+    w.buf.push_str(": ")
+    w.buf.push_bytes(v.description(src))
+    w.has_header = true
+
+    if v.body(src) is .Some(body_bs) {
+        push_eol(mut w)
+        push_eol(mut w)
+        w.buf.push_bytes(body_bs)
+        w.has_body = true
+    }
+
+    if v.footer_count() > 0u64 {
+        let it: FooterIter = v.footers()
+        loop {
+            let .Some(fv) = it.next(src) else { break }
+            if w.footer_count == 0u64 {
+                push_eol(mut w)
+                push_eol(mut w)
+            } else {
+                push_eol(mut w)
+                if w.opts.blank_line_between_footers || w.prev_footer_multiline {
+                    push_eol(mut w)
+                }
+            }
+            w.buf.push_bytes(fv.token(src))
+            w.buf.push_str(fv.separator.as_str())
+            let val_bs: [u8] = fv.value(src)
+            w.buf.push_bytes(val_bs)
+            w.footer_count += 1u64
+            w.prev_footer_multiline = has_newline(val_bs)
+        }
+    }
+
+    if w.opts.trailing_newline {
+        push_eol(mut w)
+    }
+}
+
+/// Finish writing and return the formatted commit as a UTF-8 `str`.
+pub fn CommitWriter.finish(move w: CommitWriter) -> str fails { ParseError } {
+    let n: u64 = w.buf.len()
+    w.buf.into_str() catch {
+        std.Malformed { .. } => fail ParseError.with_span(.InvalidUtf8, Range.new(0u64, n), 1u64),
+    }
+}
+
+/// Finish writing and return the raw formatted bytes.
+pub fn CommitWriter.finish_bytes(move w: CommitWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Format an owned [[Commit]] into a canonical Conventional Commit `str`.
+pub fn format_commit(c: Commit) -> str fails { ParseError } {
+    format_commit_with(c, FormatOptions.default())?
+}
+
+/// Format an owned [[Commit]] using custom [[FormatOptions]].
+pub fn format_commit_with(c: Commit, opts: FormatOptions) -> str fails { ParseError } {
+    let w: CommitWriter = CommitWriter.with_options(opts)
+    w.write_commit(c)
+    w.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// Grouped Markdown Changelog Renderer
+// ---------------------------------------------------------------------------
+
+/// Configuration for [[render_changelog_with]].
+@derive(Eq, Show)
+pub struct ChangelogOptions {
+    /// Optional release title heading (e.g. `"v1.2.0 (2026-12-31)"`); omitted when `.None`.
+    pub title: Option<str>
+    /// Include `build`, `ci`, `test`, `style`, `chore`, and custom commit types (`true` by default).
+    pub include_internal: bool
+    /// Include a computed SemVer bump hint line when `title` is present (`false` by default).
+    pub include_bump_hint: bool
+    /// SemVer bump policy used when `include_bump_hint == true`.
+    pub bump_policy: BumpPolicy
+}
+
+/// Default changelog rendering options (all sections included, no title heading).
+pub fn ChangelogOptions.default() -> ChangelogOptions {
+    ChangelogOptions {
+        title: .None,
+        include_internal: true,
+        include_bump_hint: false,
+        bump_policy: BumpPolicy.strict_spec(),
+    }
+}
+
+/// Append a single Markdown bullet `- **scope:** text` or `- text`.
+priv fn push_bullet(mut out: std.bytes.Bytes, scope: Option<Scope>, text: str) {
+    out.push_str("- ")
+    if scope is .Some(sc) {
+        out.push_str("**")
+        out.push_str(sc.raw)
+        out.push_str(":** ")
+    }
+    out.push_str(text)
+    out.push_byte(0x0Au8)
+}
+
+/// Append a named changelog section if `indices` is non-empty.
+priv fn push_section(
+    mut out: std.bytes.Bytes,
+    heading: str,
+    commits: [Commit],
+    indices: [u64],
+    use_breaking_desc: bool,
+) {
+    let count: u64 = indices.len()
+    if count == 0u64 {
+        return
+    }
+    if !out.is_empty() {
+        out.push_byte(0x0Au8)
+    }
+    out.push_str("### ")
+    out.push_str(heading)
+    out.push_byte(0x0Au8)
+    out.push_byte(0x0Au8)
+    let i: u64 = 0u64
+    while i < count {
+        let idx: u64 = indices[i]
+        let c: Commit = commits[idx].clone()
+        let text: str = if use_breaking_desc {
+            match c.breaking_description {
+                .Some(bd) => bd,
+                .None => c.description,
+            }
+        } else {
+            c.description
+        }
+        push_bullet(mut out, c.scope, text)
+        i += 1u64
+    }
+}
+
+/// Render a grouped Markdown changelog from a slice of parsed [[Commit]]s using default options.
+pub fn render_changelog(commits: [Commit]) -> str fails { ParseError } {
+    render_changelog_with(commits, ChangelogOptions.default())?
+}
+
+/// Render a grouped Markdown changelog from a slice of parsed [[Commit]]s using custom options.
+///
+/// Sections emitted in deterministic order (empty sections are omitted):
+/// 1. `Breaking Changes`
+/// 2. `Features` (`feat`)
+/// 3. `Bug Fixes` (`fix`)
+/// 4. `Performance` (`perf`)
+/// 5. `Refactors` (`refactor`)
+/// 6. `Documentation` (`docs`)
+/// 7. `Reverts` (`revert`)
+/// 8. `Build & CI` (`build`, `ci` — when `include_internal == true`)
+/// 9. `Tests & Chores` (`test`, `style`, `chore`, custom — when `include_internal == true`)
+pub fn render_changelog_with(commits: [Commit], opts: ChangelogOptions) -> str fails { ParseError } {
+    let breaking_idx: Vec<u64> = []
+    let feat_idx: Vec<u64> = []
+    let fix_idx: Vec<u64> = []
+    let perf_idx: Vec<u64> = []
+    let refactor_idx: Vec<u64> = []
+    let docs_idx: Vec<u64> = []
+    let revert_idx: Vec<u64> = []
+    let build_ci_idx: Vec<u64> = []
+    let internal_idx: Vec<u64> = []
+
+    let i: u64 = 0u64
+    let n: u64 = commits.len()
+    while i < n {
+        if commits[i].breaking {
+            breaking_idx.push(i)
+        }
+        match commits[i].type_kind() {
+            .Feat => feat_idx.push(i),
+            .Fix => fix_idx.push(i),
+            .Perf => perf_idx.push(i),
+            .Refactor => refactor_idx.push(i),
+            .Docs => docs_idx.push(i),
+            .Revert => revert_idx.push(i),
+            .Build | .Ci => build_ci_idx.push(i),
+            .Test | .Style | .Chore | .Custom => internal_idx.push(i),
+        }
+        i += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if opts.title is .Some(t) {
+        out.push_str("## ")
+        out.push_str(t)
+        out.push_byte(0x0Au8)
+        if opts.include_bump_hint {
+            let bump: BumpLevel = compute_bump_with(commits, opts.bump_policy)
+            out.push_byte(0x0Au8)
+            out.push_str("_SemVer bump: ")
+            out.push_str(bump.as_str())
+            out.push_str("_\n")
+        }
+    }
+
+    push_section(mut out, "Breaking Changes", commits, breaking_idx.view_of(), true)
+    push_section(mut out, "Features", commits, feat_idx.view_of(), false)
+    push_section(mut out, "Bug Fixes", commits, fix_idx.view_of(), false)
+    push_section(mut out, "Performance", commits, perf_idx.view_of(), false)
+    push_section(mut out, "Refactors", commits, refactor_idx.view_of(), false)
+    push_section(mut out, "Documentation", commits, docs_idx.view_of(), false)
+    push_section(mut out, "Reverts", commits, revert_idx.view_of(), false)
+    if opts.include_internal {
+        push_section(mut out, "Build & CI", commits, build_ci_idx.view_of(), false)
+        push_section(mut out, "Tests & Chores", commits, internal_idx.view_of(), false)
+    }
+
+    let total: u64 = out.len()
+    out.into_str() catch {
+        std.Malformed { .. } => fail ParseError.with_span(.InvalidUtf8, Range.new(0u64, total), 1u64),
+    }
+}

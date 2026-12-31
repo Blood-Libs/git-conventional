@@ -1,0 +1,180 @@
+/// Byte spans and rich error taxonomy (`ErrorKind`, `ParseError`) for
+/// Conventional Commits v1.0.0 parsing, streaming, and formatting.
+///
+/// All types in this module are `@derive(Copy, Eq, Show)` so the zero-allocation
+/// view parser (`parse_commit_view`), footer iterator (`FooterIter`), and buffer
+/// formatter (`format_commit_view_into`) allocate 0 heap bytes.
+namespace git_conventional
+
+/// Compact byte range `[start, end)` within a source buffer (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a new [[Range]].
+@inline(always)
+pub fn Range.new(start: u64, end: u64) -> Range {
+    Range { start: start, end: end }
+}
+
+/// Construct an empty [[Range]] at `offset`.
+@inline(always)
+pub fn Range.empty(offset: u64) -> Range {
+    Range { start: offset, end: offset }
+}
+
+/// Byte length of the range.
+@inline(always)
+pub fn Range.len(r: Range) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+/// Return `true` when the range is empty.
+@inline(always)
+pub fn Range.is_empty(r: Range) -> bool {
+    r.end <= r.start
+}
+
+/// Borrow the byte slice covered by `r` inside `data`.
+@inline(always)
+pub fn Range.slice(r: Range, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if r.start <= n { r.start } else { n }
+    let b: u64 = if r.end <= n { r.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Decode the byte slice covered by `r` inside `data` as an owned UTF-8 `str`.
+pub fn Range.to_str(r: Range, data: [u8]) -> str fails { ParseError } {
+    let sl: [u8] = r.slice(data)
+    std.text.from_utf8_slice(sl) catch {
+        std.Malformed { .. } => fail ParseError.with_span(.InvalidUtf8, r, 1u64),
+    }
+}
+
+/// Byte span `[start, end)` with 1-based line number (24 bytes).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+}
+
+/// Construct a new [[Span]].
+@inline(always)
+pub fn Span.new(start: u64, end: u64, line: u64) -> Span {
+    Span { start: start, end: end, line: line }
+}
+
+/// Byte length of the span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Borrow the byte slice covered by `s` inside `data`.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Categories of syntax, encoding, streaming, or formatting errors.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The commit type is missing or not followed by a valid delimiter (`(`, `!`, or `:`).
+    MissingType
+    /// The scope has an invalid format (empty, unclosed, or containing disallowed characters).
+    InvalidScope
+    /// The commit description is missing after `:`.
+    MissingDescription
+    /// The body does not begin after a blank line following the summary.
+    InvalidBody
+    /// A footer has an invalid token, separator, or missing value.
+    InvalidFooter
+    /// Any other violation of the Conventional Commits v1.0.0 grammar.
+    InvalidFormat
+    /// Input bytes are not valid UTF-8.
+    InvalidUtf8
+    /// A length-prefixed commit stream ended unexpectedly.
+    TruncatedStream
+    /// Caller-supplied output slice was too small for zero-allocation formatting.
+    BufferTooSmall
+}
+
+/// Human-readable message describing `kind`.
+pub fn ErrorKind.description(k: ErrorKind) -> str {
+    match k {
+        .MissingType => "Missing type in the commit summary, expected `type: description`",
+        .InvalidScope => "Incorrect scope syntax in commit summary, expected `type(scope): description`",
+        .MissingDescription => "Missing description in commit summary, expected `type: description`",
+        .InvalidBody => "Incorrect body syntax",
+        .InvalidFooter => "Incorrect footer syntax",
+        .InvalidFormat => "Incorrect conventional commit format",
+        .InvalidUtf8 => "Invalid UTF-8 byte sequence in commit message",
+        .TruncatedStream => "Truncated length-prefixed commit stream",
+        .BufferTooSmall => "Output buffer too small for formatted commit",
+    }
+}
+
+/// Detailed, zero-allocation parse/format error carrying kind, byte offset, line, and span.
+@derive(Copy, Eq, Show)
+pub struct ParseError {
+    /// Specific error category.
+    pub kind: ErrorKind
+    /// 0-based byte offset where the error occurred.
+    pub offset: u64
+    /// 1-based line number where the error occurred.
+    pub line: u64
+    /// Byte span `[start, end)` highlighting the offending token or region.
+    pub span: Range
+}
+
+/// Construct a [[ParseError]] at a single byte offset and 1-based line.
+@inline(always)
+pub fn ParseError.new(kind: ErrorKind, offset: u64, line: u64) -> ParseError {
+    ParseError {
+        kind: kind,
+        offset: offset,
+        line: line,
+        span: Range.empty(offset),
+    }
+}
+
+/// Construct a [[ParseError]] covering `span` on 1-based `line`.
+@inline(always)
+pub fn ParseError.with_span(kind: ErrorKind, span: Range, line: u64) -> ParseError {
+    ParseError {
+        kind: kind,
+        offset: span.start,
+        line: line,
+        span: span,
+    }
+}
+
+/// Construct a `BufferTooSmall` error recording `needed` in `span.end` and `capacity` in `span.start`.
+@inline(always)
+pub fn ParseError.buffer_too_small(needed: u64, capacity: u64) -> ParseError {
+    ParseError {
+        kind: .BufferTooSmall,
+        offset: capacity,
+        line: 0u64,
+        span: Range.new(capacity, needed),
+    }
+}
+
+/// Return the [[ErrorKind]] of `err`.
+@inline(always)
+pub fn ParseError.kind(err: ParseError) -> ErrorKind {
+    err.kind
+}
+
+/// Return the human-readable description for `err`.
+@inline
+pub fn ParseError.message(err: ParseError) -> str {
+    err.kind.description()
+}

@@ -1,0 +1,861 @@
+/// Zero-allocation, SIMD-accelerated Conventional Commits v1.0.0 view parser
+/// (`CommitView`, `FooterView`, `FooterIter`, `parse_commit_view`) and zero-copy
+/// batch stream parsers (`LengthPrefixedCommitIter`, `DelimitedCommitIter`).
+///
+/// All types in this module are `@derive(Copy, Eq, Show)` and execute with
+/// **0 heap allocations** (verified under `@budget(max_heap_allocs: 0)`).
+/// Semantics match the Conventional Commits v1.0.0 specification and upstream
+/// `git-conventional 1.1.0` bit-for-bit.
+namespace git_conventional
+
+// ---------------------------------------------------------------------------
+// Low-Level SIMD Scanning Primitives
+// ---------------------------------------------------------------------------
+
+/// Scan a `<type>` token starting at `pos` within `end`:
+/// matches 1+ UTF-8 characters other than Unicode `White_Space`, `(`, `)`, `:`, `!`.
+/// Returns the end byte offset (`== pos` if no valid character was matched).
+@inline
+priv fn scan_type_end(data: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    while p < end {
+        if end - p >= 16u64 {
+            p = std.bytes.find_stop_nibble(data, p, end, TYPE_STOP_LO, TYPE_STOP_HI)
+            if p >= end {
+                return end
+            }
+        }
+        let b: u8 = data[p]
+        if b < 0x80u8 {
+            if is_ascii_type_stop(b) {
+                return p
+            }
+            p += 1u64
+        } else {
+            let w: u64 = ws_len_at(data, p, end)
+            if w > 0u64 {
+                return p
+            }
+            // Advance across the non-whitespace non-ASCII byte (valid UTF-8 continuation bytes
+            // are >= 0x80 and also cannot start Unicode whitespace).
+            p += 1u64
+        }
+    }
+    p
+}
+
+/// Scan a `<scope>` inside parentheses starting at `pos` within `end`:
+/// matches 1+ bytes other than `\n`, `\r`, `(`, `)`.
+@inline
+priv fn scan_scope_end(data: [u8], pos: u64, end: u64) -> u64 {
+    if end - pos >= 16u64 {
+        return std.bytes.find_stop_nibble(data, pos, end, SCOPE_STOP_LO, SCOPE_STOP_HI)
+    }
+    let p: u64 = pos
+    while p < end {
+        let b: u8 = data[p]
+        if b == 0x29u8 || b == 0x28u8 || b == 0x0Au8 || b == 0x0Du8 {
+            return p
+        }
+        p += 1u64
+    }
+    p
+}
+
+/// Consume one `\n` or `\r\n` line ending at `pos` within `end`.
+/// Returns the new offset, or `pos` unchanged if no valid line ending is present
+/// (bare `\r` not followed by `\n` is NOT a valid line ending, matching `winnow::ascii::line_ending`).
+@inline(always)
+priv fn consume_line_ending(data: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return pos
+    }
+    let b: u8 = data[pos]
+    if b == 0x0Au8 {
+        return pos + 1u64
+    }
+    if b == 0x0Du8 && pos + 1u64 < end && data[pos + 1u64] == 0x0Au8 {
+        return pos + 2u64
+    }
+    pos
+}
+
+/// Check whether `data[pos..end]` begins with the exact 15-byte literal `"BREAKING CHANGE"`.
+@inline
+priv fn starts_with_breaking_phrase(data: [u8], pos: u64, end: u64) -> bool {
+    if end - pos < 15u64 {
+        return false
+    }
+    data[pos] == 0x42u8 && std.bytes.eq(data[pos..pos + 15u64], BREAKING_PHRASE)
+}
+
+/// Match `(token, separator)` at `pos` within `limit`.
+/// Returns `(matched, token_end, sep_end, separator)`.
+@inline
+priv fn match_token_sep(data: [u8], pos: u64, limit: u64) -> (bool, u64, u64, FooterSeparator) {
+    if pos >= limit {
+        return (false, pos, pos, .ColonSpace)
+    }
+    let tok_end: u64 = if starts_with_breaking_phrase(data, pos, limit) {
+        pos + 15u64
+    } else {
+        let te: u64 = scan_type_end(data, pos, limit)
+        if te == pos {
+            return (false, pos, pos, .ColonSpace)
+        }
+        te
+    }
+    if tok_end >= limit {
+        return (false, pos, pos, .ColonSpace)
+    }
+    let s0: u8 = data[tok_end]
+    if s0 == 0x3Au8 {
+        return (true, tok_end, tok_end + 1u64, .ColonSpace)
+    }
+    if s0 == 0x20u8 && tok_end + 1u64 < limit && data[tok_end + 1u64] == 0x23u8 {
+        return (true, tok_end, tok_end + 2u64, .SpaceHash)
+    }
+    (false, pos, pos, .ColonSpace)
+}
+
+/// Fast-path test for whether a line `data[line_start..line_end]` is empty or all whitespace.
+@inline(always)
+priv fn line_is_empty_or_ws(data: [u8], line_start: u64, line_end: u64) -> bool {
+    if line_start >= line_end {
+        return true
+    }
+    let b0: u8 = data[line_start]
+    if b0 > 0x20u8 && b0 < 0x80u8 {
+        return false
+    }
+    if b0 == 0x0Au8 {
+        return line_start + 1u64 == line_end
+    }
+    if b0 == 0x0Du8 && line_start + 1u64 < line_end && data[line_start + 1u64] == 0x0Au8 {
+        return line_start + 2u64 == line_end
+    }
+    is_all_ws(data, line_start, line_end)
+}
+
+/// Count `\n` bytes in `data[0..offset]` to compute a 1-based line number on error paths.
+priv fn line_number_at(data: [u8], offset: u64) -> u64 {
+    let lim: u64 = if offset <= data.len() { offset } else { data.len() }
+    let line: u64 = 1u64
+    let p: u64 = 0u64
+    while p < lim {
+        let nl: u64 = std.bytes.find_byte(data, p, lim, 0x0Au8)
+        if nl >= lim {
+            break
+        }
+        line += 1u64
+        p = nl + 1u64
+    }
+    line
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Component Validators (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Validate a standalone commit `<type>` byte slice (1+ chars, no whitespace/parens/`:`/`!`).
+pub fn validate_type(input: [u8]) -> bool {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return false
+    }
+    scan_type_end(input, 0u64, n) == n
+}
+
+/// Validate a standalone commit `<scope>` byte slice (1+ chars, no `\n`, `\r`, `(`, `)`).
+pub fn validate_scope(input: [u8]) -> bool {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return false
+    }
+    scan_scope_end(input, 0u64, n) == n
+}
+
+/// Validate a standalone footer `<token>` byte slice (`"BREAKING CHANGE"` or valid `<type>`).
+pub fn validate_footer_token(input: [u8]) -> bool {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        return false
+    }
+    if n == 15u64 && std.bytes.eq(input, BREAKING_PHRASE) {
+        return true
+    }
+    scan_type_end(input, 0u64, n) == n
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Footer View & Iterator (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy footer descriptor referencing byte ranges inside the original commit buffer.
+@derive(Copy, Eq, Show)
+pub struct FooterView {
+    /// Byte range of the footer token (e.g. `Reviewed-by`, `BREAKING CHANGE`, `Closes`).
+    pub token_range: Range
+    /// Separator kind (`ColonSpace` for `:` / `: `, `SpaceHash` for ` #`).
+    pub separator: FooterSeparator
+    /// Byte range of the trimmed footer value (may span multiple lines).
+    pub value_range: Range
+}
+
+/// Borrow the footer token slice from `data`.
+@inline(always)
+pub fn FooterView.token(fv: FooterView, data: [u8]) -> [u8] from { data } {
+    fv.token_range.slice(data)
+}
+
+/// Borrow the footer value slice from `data`.
+@inline(always)
+pub fn FooterView.value(fv: FooterView, data: [u8]) -> [u8] from { data } {
+    fv.value_range.slice(data)
+}
+
+/// Return `true` if this footer's token signals a breaking change (case-insensitive).
+@inline(always)
+pub fn FooterView.is_breaking(fv: FooterView, data: [u8]) -> bool {
+    is_breaking_token_ci(fv.token_range.slice(data))
+}
+
+/// Return `true` if this footer's token is exact uppercase `"BREAKING CHANGE"` or `"BREAKING-CHANGE"`.
+@inline(always)
+pub fn FooterView.is_breaking_exact(fv: FooterView, data: [u8]) -> bool {
+    is_breaking_token_exact(fv.token_range.slice(data))
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over the footers of a [[CommitView]].
+@derive(Copy, Eq, Show)
+pub struct FooterIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Construct an empty [[FooterIter]].
+@inline(always)
+pub fn FooterIter.empty() -> FooterIter {
+    FooterIter { pos: 0u64, end: 0u64 }
+}
+
+/// Advance one footer inside `data[pos..end]`.
+/// Internal helper returning `(ok, footer, next_pos)` or failing with `InvalidFooter`
+/// when a footer has an empty value.
+@inline
+priv fn parse_one_footer(data: [u8], pos: u64, end: u64) -> (bool, FooterView, u64) fails { ParseError } {
+    let empty_fv: FooterView = FooterView {
+        token_range: Range.empty(pos),
+        separator: .ColonSpace,
+        value_range: Range.empty(pos),
+    }
+    if pos >= end {
+        return (false, empty_fv, pos)
+    }
+    let (matched, tok_end, sep_end, sep): (bool, u64, u64, FooterSeparator) = match_token_sep(data, pos, end)
+    if !matched {
+        return (false, empty_fv, pos)
+    }
+    let val_start: u64 = skip_ws(data, sep_end, end)
+    if val_start >= end {
+        fail ParseError.with_span(.InvalidFooter, Range.new(pos, sep_end), line_number_at(data, pos))
+    }
+
+    // Scan lines belonging to this footer value until EOF or a subsequent line starting with (token, sep).
+    let cur: u64 = val_start
+    let line_idx: u64 = 0u64
+    while cur < end {
+        let nl: u64 = std.bytes.find_byte(data, cur, end, 0x0Au8)
+        let line_end: u64 = if nl < end { nl + 1u64 } else { end }
+        if line_idx > 0u64 {
+            let trimmed: u64 = trim_end_ws(data, cur, line_end)
+            if trimmed > cur {
+                let (is_next, _, _, _): (bool, u64, u64, FooterSeparator) = match_token_sep(data, cur, trimmed)
+                if is_next {
+                    break
+                }
+            }
+        }
+        cur = line_end
+        line_idx += 1u64
+    }
+
+    let val_end: u64 = trim_end_ws(data, val_start, cur)
+    let fv: FooterView = FooterView {
+        token_range: Range.new(pos, tok_end),
+        separator: sep,
+        value_range: Range.new(val_start, val_end),
+    }
+    (true, fv, cur)
+}
+
+/// Yield the next [[FooterView]] from `data` with **0 heap allocations**.
+@inline
+pub fn FooterIter.next(mut it: FooterIter, data: [u8]) -> Option<FooterView> {
+    let lim: u64 = if it.end <= data.len() { it.end } else { data.len() }
+    if it.pos >= lim {
+        return .None
+    }
+    let (matched, tok_end, sep_end, sep): (bool, u64, u64, FooterSeparator) = match_token_sep(data, it.pos, lim)
+    if !matched {
+        it.pos = lim
+        return .None
+    }
+    let val_start: u64 = skip_ws(data, sep_end, lim)
+    if val_start >= lim {
+        it.pos = lim
+        return .None
+    }
+    let cur: u64 = val_start
+    let line_idx: u64 = 0u64
+    while cur < lim {
+        let nl: u64 = std.bytes.find_byte(data, cur, lim, 0x0Au8)
+        let line_end: u64 = if nl < lim { nl + 1u64 } else { lim }
+        if line_idx > 0u64 {
+            let trimmed: u64 = trim_end_ws(data, cur, line_end)
+            if trimmed > cur {
+                let (is_next, _, _, _): (bool, u64, u64, FooterSeparator) = match_token_sep(data, cur, trimmed)
+                if is_next {
+                    break
+                }
+            }
+        }
+        cur = line_end
+        line_idx += 1u64
+    }
+    let val_end: u64 = trim_end_ws(data, val_start, cur)
+    let tok_start: u64 = it.pos
+    it.pos = cur
+    .Some(FooterView {
+        token_range: Range.new(tok_start, tok_end),
+        separator: sep,
+        value_range: Range.new(val_start, val_end),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Commit View (`@derive(Copy)`) & SIMD Parser
+// ---------------------------------------------------------------------------
+
+// Bit flags packed inside `CommitView.flags` so `CommitView` stays 52 bytes
+// (single 64-byte cache line, `@derive(Copy)` with zero lint warnings).
+const FLAG_HAS_SCOPE: u32 = 1u32
+const FLAG_BANG: u32 = 2u32
+const FLAG_HAS_BODY: u32 = 4u32
+const FLAG_BREAKING: u32 = 8u32
+const FLAG_HAS_BREAKING_DESC: u32 = 16u32
+const MAX_COMMIT_BYTES: u64 = 0xFFFF_FFFFu64
+
+/// Zero-copy, stack-only parsed view of a Conventional Commit v1.0.0 message (52 bytes,
+/// fits inside a single 64-byte CPU cache line).
+/// Borrows all fields directly from the caller's `[u8]` slice with 0 heap allocations.
+@derive(Copy, Eq, Show)
+pub struct CommitView {
+    /// End byte offset of `<type>` (always starts at offset 0).
+    pub type_end: u32
+    /// Start byte offset of `<scope>` (valid when `has_scope()` is `true`).
+    pub scope_start: u32
+    /// End byte offset of `<scope>`.
+    pub scope_end: u32
+    /// Start byte offset of `<description>`.
+    pub desc_start: u32
+    /// End byte offset of `<description>`.
+    pub desc_end: u32
+    /// Start byte offset of `<body>` (valid when `has_body()` is `true`).
+    pub body_start: u32
+    /// End byte offset of `<body>`.
+    pub body_end: u32
+    /// Start byte offset of the footer section (or `footers_end` if none).
+    pub footers_start: u32
+    /// End byte offset of the footer section.
+    pub footers_end: u32
+    /// Start byte offset of breaking-change explanation (valid when `is_breaking()` is `true`).
+    pub breaking_desc_start: u32
+    /// End byte offset of breaking-change explanation.
+    pub breaking_desc_end: u32
+    /// Total number of validated footers.
+    pub footer_count: u32
+    /// Packed boolean flags (`has_scope`, `bang`, `has_body`, `breaking`, `has_breaking_desc`).
+    pub flags: u32
+}
+
+/// Return the byte [[Range]] of `<type>`.
+@inline(always)
+pub fn CommitView.type_range(v: CommitView) -> Range {
+    Range.new(0u64, v.type_end.to_u64())
+}
+
+/// Return `true` when an optional `(scope)` was present.
+@inline(always)
+pub fn CommitView.has_scope(v: CommitView) -> bool {
+    (v.flags & FLAG_HAS_SCOPE) != 0u32
+}
+
+/// Return the byte [[Range]] of `<scope>`, if present.
+@inline(always)
+pub fn CommitView.scope_range(v: CommitView) -> Option<Range> {
+    if v.has_scope() {
+        .Some(Range.new(v.scope_start.to_u64(), v.scope_end.to_u64()))
+    } else {
+        .None
+    }
+}
+
+/// Return the byte [[Range]] of `<description>`.
+@inline(always)
+pub fn CommitView.desc_range(v: CommitView) -> Range {
+    Range.new(v.desc_start.to_u64(), v.desc_end.to_u64())
+}
+
+/// Return `true` when a commit body was present.
+@inline(always)
+pub fn CommitView.has_body(v: CommitView) -> bool {
+    (v.flags & FLAG_HAS_BODY) != 0u32
+}
+
+/// Return the byte [[Range]] of `<body>`, if present.
+@inline(always)
+pub fn CommitView.body_range(v: CommitView) -> Option<Range> {
+    if v.has_body() {
+        .Some(Range.new(v.body_start.to_u64(), v.body_end.to_u64()))
+    } else {
+        .None
+    }
+}
+
+/// Return the byte [[Range]] of the breaking-change explanation, if present.
+@inline(always)
+pub fn CommitView.breaking_desc_range(v: CommitView) -> Option<Range> {
+    if (v.flags & FLAG_HAS_BREAKING_DESC) != 0u32 {
+        .Some(Range.new(v.breaking_desc_start.to_u64(), v.breaking_desc_end.to_u64()))
+    } else {
+        .None
+    }
+}
+
+/// Borrow the commit type bytes from `data`.
+@inline(always)
+pub fn CommitView.commit_type(v: CommitView, data: [u8]) -> [u8] from { data } {
+    v.type_range().slice(data)
+}
+
+/// Classify the commit type into [[CommitTypeKind]] without heap allocation.
+@inline(always)
+pub fn CommitView.type_kind(v: CommitView, data: [u8]) -> CommitTypeKind {
+    classify_type_bytes(v.type_range().slice(data))
+}
+
+/// Borrow the optional commit scope bytes from `data`.
+@inline(always)
+pub fn CommitView.scope(v: CommitView, data: [u8]) -> Option<[u8]> from { data } {
+    if v.has_scope() {
+        .Some(Range.new(v.scope_start.to_u64(), v.scope_end.to_u64()).slice(data))
+    } else {
+        .None
+    }
+}
+
+/// Return `true` when the header included an explicit `!` flag.
+@inline(always)
+pub fn CommitView.has_bang(v: CommitView) -> bool {
+    (v.flags & FLAG_BANG) != 0u32
+}
+
+/// Return `true` when this commit represents a breaking change.
+@inline(always)
+pub fn CommitView.is_breaking(v: CommitView) -> bool {
+    (v.flags & FLAG_BREAKING) != 0u32
+}
+
+/// Borrow the commit description bytes from `data`.
+@inline(always)
+pub fn CommitView.description(v: CommitView, data: [u8]) -> [u8] from { data } {
+    v.desc_range().slice(data)
+}
+
+/// Borrow the optional commit body bytes from `data`.
+@inline(always)
+pub fn CommitView.body(v: CommitView, data: [u8]) -> Option<[u8]> from { data } {
+    if v.has_body() {
+        .Some(Range.new(v.body_start.to_u64(), v.body_end.to_u64()).slice(data))
+    } else {
+        .None
+    }
+}
+
+/// Borrow the optional breaking-change explanation bytes from `data`.
+/// Returns the first `BREAKING CHANGE` / `BREAKING-CHANGE` footer value when present,
+/// otherwise the header description when `!` was specified.
+@inline(always)
+pub fn CommitView.breaking_description(v: CommitView, data: [u8]) -> Option<[u8]> from { data } {
+    if (v.flags & FLAG_HAS_BREAKING_DESC) != 0u32 {
+        .Some(Range.new(v.breaking_desc_start.to_u64(), v.breaking_desc_end.to_u64()).slice(data))
+    } else {
+        .None
+    }
+}
+
+/// Return the number of footers on this commit.
+@inline(always)
+pub fn CommitView.footer_count(v: CommitView) -> u64 {
+    v.footer_count.to_u64()
+}
+
+/// Create a zero-allocation [[FooterIter]] over all footers in this commit.
+@inline(always)
+pub fn CommitView.footers(v: CommitView) -> FooterIter {
+    FooterIter { pos: v.footers_start.to_u64(), end: v.footers_end.to_u64() }
+}
+
+/// Pack fields into a compact 52-byte [[CommitView]].
+@inline(always)
+priv fn make_commit_view(
+    type_end: u64,
+    scope_start: u64,
+    scope_end: u64,
+    has_scope: bool,
+    bang: bool,
+    desc_start: u64,
+    desc_end: u64,
+    body_start: u64,
+    body_end: u64,
+    has_body: bool,
+    footers_start: u64,
+    footers_end: u64,
+    footer_count: u64,
+    breaking: bool,
+    bdesc_start: u64,
+    bdesc_end: u64,
+    has_bdesc: bool,
+) -> CommitView {
+    let flags: u32 = (if has_scope { FLAG_HAS_SCOPE } else { 0u32 })
+        | (if bang { FLAG_BANG } else { 0u32 })
+        | (if has_body { FLAG_HAS_BODY } else { 0u32 })
+        | (if breaking { FLAG_BREAKING } else { 0u32 })
+        | (if has_bdesc { FLAG_HAS_BREAKING_DESC } else { 0u32 })
+    CommitView {
+        type_end: type_end.to_u32(),
+        scope_start: scope_start.to_u32(),
+        scope_end: scope_end.to_u32(),
+        desc_start: desc_start.to_u32(),
+        desc_end: desc_end.to_u32(),
+        body_start: body_start.to_u32(),
+        body_end: body_end.to_u32(),
+        footers_start: footers_start.to_u32(),
+        footers_end: footers_end.to_u32(),
+        breaking_desc_start: bdesc_start.to_u32(),
+        breaking_desc_end: bdesc_end.to_u32(),
+        footer_count: footer_count.to_u32(),
+        flags: flags,
+    }
+}
+
+/// Parse a Conventional Commit v1.0.0 message directly from `data` with **0 heap allocations**.
+///
+/// Exact grammar parity with upstream `git-conventional 1.1.0`:
+/// - `<type>["("<scope>")"]["!"]":"<whitespace>*<description>`
+/// - Followed by EOF or `<line_ending>` (`\n` or `\r\n`).
+/// - If more content follows, a blank line (`\n` or `\r\n`) is required before `<body>` or `<footer>`.
+/// - Additional blank lines are skipped.
+/// - `<body>` continues until EOF or a line following an empty/whitespace-only line that starts
+///   with `<token>(":"|" #")`. Trailing whitespace is trimmed from `<body>`.
+/// - Footers continue until EOF, each with multi-line values ending before the next line starting
+///   with `<token>(":"|" #")` (trailing whitespace trimmed from each value).
+pub fn parse_commit_view(data: [u8]) -> CommitView fails { ParseError } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        fail ParseError.new(.MissingType, 0u64, 1u64)
+    }
+    if n > MAX_COMMIT_BYTES {
+        fail ParseError.new(.InvalidFormat, 0u64, 1u64)
+    }
+
+    // 1. Parse <type>
+    let type_end: u64 = scan_type_end(data, 0u64, n)
+    if type_end == 0u64 {
+        fail ParseError.new(.MissingType, 0u64, 1u64)
+    }
+    let pos: u64 = type_end
+
+    // 2. Optional "(" <scope> ")"
+    let has_scope: bool = false
+    let scope_start: u64 = 0u64
+    let scope_end: u64 = 0u64
+    if pos < n && data[pos] == 0x28u8 {
+        let s_start: u64 = pos + 1u64
+        let s_end: u64 = scan_scope_end(data, s_start, n)
+        if s_end == s_start {
+            // Empty scope `type(): desc` or immediate `(`/`\r`/`\n` -> cut with InvalidScope
+            fail ParseError.with_span(.InvalidScope, Range.new(pos, s_end), 1u64)
+        }
+        if s_end < n && data[s_end] == 0x29u8 {
+            has_scope = true
+            scope_start = s_start
+            scope_end = s_end
+            pos = s_end + 1u64
+        } else {
+            // Unclosed scope (e.g. `foo(: bar` or `foo(a\nb): bar`): upstream `opt(...)`
+            // backtracks to `(` and then fails expecting `:` with `MissingType`.
+            fail ParseError.with_span(.MissingType, Range.new(pos, s_end), 1u64)
+        }
+    }
+
+    // 3. Optional "!" breaking indicator
+    let bang: bool = false
+    if pos < n && data[pos] == 0x21u8 {
+        bang = true
+        pos += 1u64
+    }
+
+    // 4. Required ":" separator
+    if pos >= n || data[pos] != 0x3Au8 {
+        fail ParseError.with_span(.MissingType, Range.new(0u64, pos), 1u64)
+    }
+    pos += 1u64
+
+    // 5. Optional whitespace followed by non-empty <description> up to \r or \n
+    pos = skip_ws(data, pos, n)
+    if pos >= n {
+        fail ParseError.new(.MissingDescription, pos, 1u64)
+    }
+    let desc_start: u64 = pos
+    let desc_end: u64 = std.bytes.find_byte2(data, desc_start, n, 0x0Au8, 0x0Du8)
+    if desc_end == desc_start {
+        fail ParseError.new(.MissingDescription, desc_start, 1u64)
+    }
+    pos = desc_end
+
+    // 6. Summary must terminate with \n, \r\n, or EOF (bare \r is invalid)
+    if pos < n {
+        let after_nl: u64 = consume_line_ending(data, pos, n)
+        if after_nl == pos {
+            fail ParseError.new(.InvalidFormat, pos, 1u64)
+        }
+        pos = after_nl
+    }
+
+    // Fast path: header-only commit with no body and no footers!
+    if pos == n {
+        return make_commit_view(
+            type_end, scope_start, scope_end, has_scope, bang,
+            desc_start, desc_end, n, n, false,
+            n, n, 0u64,
+            bang, if bang { desc_start } else { n }, if bang { desc_end } else { n }, bang,
+        )
+    }
+
+    // 7. Blank line required after summary before body/footers
+    let after_blank: u64 = consume_line_ending(data, pos, n)
+    if after_blank == pos {
+        fail ParseError.new(.InvalidBody, pos, 2u64)
+    }
+    pos = after_blank
+
+    // Skip any extra blank lines (`\n` or `\r\n`)
+    while pos < n {
+        let next_pos: u64 = consume_line_ending(data, pos, n)
+        if next_pos == pos {
+            break
+        }
+        pos = next_pos
+    }
+
+    // Fast path: trailing blank lines only, no body and no footers
+    if pos == n {
+        return make_commit_view(
+            type_end, scope_start, scope_end, has_scope, bang,
+            desc_start, desc_end, n, n, false,
+            n, n, 0u64,
+            bang, if bang { desc_start } else { n }, if bang { desc_end } else { n }, bang,
+        )
+    }
+
+    // 8. Scan body lines until EOF or a footer line following an empty/ws-only line
+    let body_start: u64 = pos
+    let cur: u64 = pos
+    let prior_is_empty: bool = true
+    while cur < n {
+        let nl: u64 = std.bytes.find_byte(data, cur, n, 0x0Au8)
+        let line_end: u64 = if nl < n { nl + 1u64 } else { n }
+        if prior_is_empty {
+            let trimmed: u64 = trim_end_ws(data, cur, line_end)
+            if trimmed > cur {
+                let (is_footer, _, _, _): (bool, u64, u64, FooterSeparator) = match_token_sep(data, cur, trimmed)
+                if is_footer {
+                    break
+                }
+            }
+        }
+        prior_is_empty = line_is_empty_or_ws(data, cur, line_end)
+        cur = line_end
+    }
+
+    let has_body: bool = cur > body_start
+    let body_end: u64 = if has_body { trim_end_ws(data, body_start, cur) } else { cur }
+
+    // 9. Validate footers (if any) in one zero-alloc pass and capture first breaking footer
+    let footers_start: u64 = cur
+    let footer_count: u64 = 0u64
+    let breaking: bool = false
+    let has_breaking_desc: bool = false
+    let bdesc_start: u64 = n
+    let bdesc_end: u64 = n
+
+    let fp: u64 = footers_start
+    while fp < n {
+        let (ok, fv, next_fp): (bool, FooterView, u64) = parse_one_footer(data, fp, n)?
+        if !ok {
+            break
+        }
+        footer_count += 1u64
+        if !has_breaking_desc && fv.is_breaking_exact(data) {
+            breaking = true
+            has_breaking_desc = true
+            bdesc_start = fv.value_range.start
+            bdesc_end = fv.value_range.end
+        }
+        fp = next_fp
+    }
+
+    // Consume any remaining trailing line endings after footers (if any remained)
+    let tail: u64 = fp
+    while tail < n {
+        let next_t: u64 = consume_line_ending(data, tail, n)
+        if next_t == tail {
+            break
+        }
+        tail = next_t
+    }
+    if tail < n {
+        fail ParseError.new(.InvalidFormat, tail, line_number_at(data, tail))
+    }
+
+    // Fallback: `!` in header makes the commit breaking using description as breaking_description
+    if !has_breaking_desc && bang {
+        breaking = true
+        has_breaking_desc = true
+        bdesc_start = desc_start
+        bdesc_end = desc_end
+    }
+
+    make_commit_view(
+        type_end, scope_start, scope_end, has_scope, bang,
+        desc_start, desc_end, body_start, body_end, has_body,
+        footers_start, fp, footer_count,
+        breaking, bdesc_start, bdesc_end, has_breaking_desc,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Batch Stream Parsers (`LengthPrefixedCommitIter`, `DelimitedCommitIter`)
+// ---------------------------------------------------------------------------
+
+/// Result of parsing a single commit record inside a batch commit stream.
+@derive(Copy, Eq, Show)
+pub enum StreamEntry {
+    /// A valid Conventional Commit record.
+    Valid {
+        pub raw: Range
+        pub commit: CommitView
+    }
+    /// A non-conventional or syntactically invalid commit record.
+    Invalid {
+        pub raw: Range
+        pub error: ParseError
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` cursor over a binary stream of `u32 LE` length-prefixed
+/// commit messages (`[len: u32 LE][utf8 bytes...]`).
+@derive(Copy, Eq, Show)
+pub struct LengthPrefixedCommitIter {
+    pub pos: u64
+}
+
+/// Construct a new [[LengthPrefixedCommitIter]] positioned at byte 0.
+@inline(always)
+pub fn LengthPrefixedCommitIter.new() -> LengthPrefixedCommitIter {
+    LengthPrefixedCommitIter { pos: 0u64 }
+}
+
+/// Read the raw byte [[Range]] of the next length-prefixed record from `data`.
+/// Returns `.None` at exact EOF, or fails with `ErrorKind.TruncatedStream` if trailing bytes
+/// cannot form a complete header or payload.
+@inline
+pub fn LengthPrefixedCommitIter.next_raw(mut it: LengthPrefixedCommitIter, data: [u8]) -> Option<Range> fails { ParseError } {
+    let n: u64 = data.len()
+    if it.pos >= n {
+        return .None
+    }
+    if n - it.pos < 4u64 {
+        fail ParseError.new(.TruncatedStream, it.pos, 0u64)
+    }
+    let len: u64 = std.bytes.load_u32_le(data, it.pos).to_u64()
+    let start: u64 = it.pos + 4u64
+    if n - start < len {
+        fail ParseError.new(.TruncatedStream, it.pos, 0u64)
+    }
+    let end: u64 = start + len
+    it.pos = end
+    .Some(Range.new(start, end))
+}
+
+/// Read and parse the next length-prefixed commit from `data` with **0 heap allocations**.
+@inline
+pub fn LengthPrefixedCommitIter.next(mut it: LengthPrefixedCommitIter, data: [u8]) -> Option<StreamEntry> fails { ParseError } {
+    let .Some(raw) = it.next_raw(data)? else { return .None }
+    let msg: [u8] = raw.slice(data)
+    let cv: CommitView = parse_commit_view(msg) catch {
+        err => return .Some(.Invalid { raw: raw, error: err }),
+    }
+    .Some(.Valid { raw: raw, commit: cv })
+}
+
+/// Zero-allocation `@derive(Copy)` cursor over a delimiter-separated stream of commit messages
+/// (for example `git log -z --format=%B`, using `0x00u8` as delimiter).
+@derive(Copy, Eq, Show)
+pub struct DelimitedCommitIter {
+    pub pos: u64
+    pub delimiter: u8
+}
+
+/// Construct a NUL-delimited (`0x00`) stream cursor compatible with `git log -z --format=%B`.
+@inline(always)
+pub fn DelimitedCommitIter.nul() -> DelimitedCommitIter {
+    DelimitedCommitIter { pos: 0u64, delimiter: 0x00u8 }
+}
+
+/// Construct a stream cursor using a custom single-byte record delimiter.
+@inline(always)
+pub fn DelimitedCommitIter.with_delimiter(delimiter: u8) -> DelimitedCommitIter {
+    DelimitedCommitIter { pos: 0u64, delimiter: delimiter }
+}
+
+/// Yield the raw byte [[Range]] of the next delimited commit record using SIMD `find_byte`.
+@inline
+pub fn DelimitedCommitIter.next_raw(mut it: DelimitedCommitIter, data: [u8]) -> Option<Range> {
+    let n: u64 = data.len()
+    if it.pos >= n {
+        return .None
+    }
+    let start: u64 = it.pos
+    let sep: u64 = std.bytes.find_byte(data, start, n, it.delimiter)
+    if sep < n {
+        it.pos = sep + 1u64
+        .Some(Range.new(start, sep))
+    } else {
+        it.pos = n
+        .Some(Range.new(start, n))
+    }
+}
+
+/// Yield and parse the next delimited commit record with **0 heap allocations**.
+@inline
+pub fn DelimitedCommitIter.next(mut it: DelimitedCommitIter, data: [u8]) -> Option<StreamEntry> {
+    let .Some(raw) = it.next_raw(data) else { return .None }
+    let msg: [u8] = raw.slice(data)
+    let cv: CommitView = parse_commit_view(msg) catch {
+        err => return .Some(.Invalid { raw: raw, error: err }),
+    }
+    .Some(.Valid { raw: raw, commit: cv })
+}

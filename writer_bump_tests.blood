@@ -1,0 +1,269 @@
+/// Tests for SemVer 2.0.0 bump calculation (`BumpLevel`, `BumpPolicy`,
+/// `compute_bump`, stream bump aggregation), canonical formatting (`CommitWriter`,
+/// `format_commit`, `format_commit_into`, `format_commit_view_into`), round-trip
+/// fidelity, and grouped Markdown changelog generation (`render_changelog`).
+namespace git_conventional
+
+test "bump_level_strict_spec_all_types" {
+    let c_feat: Commit = parse_commit("feat: add dark mode")?
+    let c_fix: Commit = parse_commit("fix: prevent null deref")?
+    let c_break_bang: Commit = parse_commit("docs!: restructure public guide")?
+    let c_break_footer: Commit = parse_commit("chore: drop node 16\n\nBREAKING CHANGE: requires Node 20+")?
+    let c_perf: Commit = parse_commit("perf: vectorize parser loop")?
+    let c_revert: Commit = parse_commit("revert: undo previous patch")?
+    let c_docs: Commit = parse_commit("docs: fix typo")?
+    let c_build: Commit = parse_commit("build: bump compiler")?
+    let c_ci: Commit = parse_commit("ci: cache toolchain")?
+    let c_refactor: Commit = parse_commit("refactor: split view module")?
+    let c_style: Commit = parse_commit("style: align imports")?
+    let c_test: Commit = parse_commit("test: add fuzz seeds")?
+    let c_custom: Commit = parse_commit("release: cut v1.0.0")?
+
+    assert c_feat.bump_level() == .Minor
+    assert c_fix.bump_level() == .Patch
+    assert c_break_bang.bump_level() == .Major
+    assert c_break_footer.bump_level() == .Major
+    assert c_perf.bump_level() == .None
+    assert c_revert.bump_level() == .None
+    assert c_docs.bump_level() == .None
+    assert c_build.bump_level() == .None
+    assert c_ci.bump_level() == .None
+    assert c_refactor.bump_level() == .None
+    assert c_style.bump_level() == .None
+    assert c_test.bump_level() == .None
+    assert c_custom.bump_level() == .None
+
+    assert BumpLevel.None.as_str() == "none"
+    assert BumpLevel.Patch.as_str() == "patch"
+    assert BumpLevel.Minor.as_str() == "minor"
+    assert BumpLevel.Major.as_str() == "major"
+}
+
+test "bump_level_extended_and_pre_1_0_policies" {
+    let c_perf: Commit = parse_commit("perf(simd): double throughput")?
+    let c_revert: Commit = parse_commit("revert: revert bad commit")?
+    let c_feat: Commit = parse_commit("feat: streaming API")?
+    let c_break: Commit = parse_commit("feat!: remove legacy API")?
+
+    // Extended policy bumps Patch on perf & revert
+    let ext: BumpPolicy = BumpPolicy.extended()
+    assert commit_bump_with(c_perf, ext) == .Patch
+    assert commit_bump_with(c_revert, ext) == .Patch
+    assert commit_bump_with(c_feat, ext) == .Minor
+    assert commit_bump_with(c_break, ext) == .Major
+
+    // Pre-1.0 policy maps breaking -> Minor and feat -> Patch
+    let pre: BumpPolicy = BumpPolicy.pre_1_0()
+    assert commit_bump_with(c_break, pre) == .Minor
+    assert commit_bump_with(c_feat, pre) == .Patch
+    assert commit_bump_with(c_perf, pre) == .None
+}
+
+test "compute_bump_sequence_precedence" {
+    let empty: Vec<Commit> = []
+    assert compute_bump(empty.view_of()) == .None
+
+    let only_docs: Vec<Commit> = [
+        parse_commit("docs: readme")?,
+        parse_commit("chore(deps): tidy")?,
+    ]
+    assert compute_bump(only_docs.view_of()) == .None
+
+    let with_fix: Vec<Commit> = [
+        parse_commit("docs: readme")?,
+        parse_commit("fix(core): clamp offset")?,
+        parse_commit("test: cover clamp")?,
+    ]
+    assert compute_bump(with_fix.view_of()) == .Patch
+
+    let with_feat: Vec<Commit> = [
+        parse_commit("fix: small bug")?,
+        parse_commit("FEAT(api): new endpoint")?,
+        parse_commit("chore: cleanup")?,
+    ]
+    assert compute_bump(with_feat.view_of()) == .Minor
+
+    let with_breaking: Vec<Commit> = [
+        parse_commit("docs: note")?,
+        parse_commit("fix!: drop deprecated flag")?,
+        parse_commit("feat: add helper")?,
+    ]
+    assert compute_bump(with_breaking.view_of()) == .Major
+}
+
+test "compute_bump_from_messages_and_stream" {
+    let msgs: [str; 5] = [
+        "Merge branch 'main'",
+        "chore: bump ci",
+        "fix(net): retry timeout",
+        "feat(auth): OAuth PKCE",
+        "docs: guide",
+    ]
+    assert compute_bump_from_messages(msgs, BumpPolicy.strict_spec()) == .Minor
+    assert compute_bump_from_messages(msgs, BumpPolicy.pre_1_0()) == .Patch
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        stream.push_u32_le(msgs[i].len().to_u32())
+        stream.push_str(msgs[i])
+        i += 1u64
+    }
+    let summary: StreamBumpSummary = compute_bump_from_stream(stream.view_of(), BumpPolicy.strict_spec())?
+    assert summary.bump == .Minor
+    assert summary.valid_count == 4u64
+    assert summary.invalid_count == 1u64
+    assert summary.breaking_count == 0u64
+    assert summary.feat_count == 1u64
+    assert summary.fix_count == 1u64
+}
+
+test "format_commit_canonical_and_roundtrip" {
+    let raw: str = "feat(parser)!: zero-copy commit view\n\nEliminate heap allocations on the hot path.\n\nSecond paragraph with context.\n\nReviewed-by: Alice\nCloses #42\nBREAKING CHANGE: CommitView now borrows raw bytes"
+    let c1: Commit = parse_commit(raw)?
+    let formatted: str = format_commit(c1)?
+    assert formatted == raw
+
+    let c2: Commit = parse_commit(formatted)?
+    assert c2 == c1
+}
+
+test "format_commit_bang_only_preserves_breaking_on_roundtrip" {
+    let c1: Commit = parse_commit("feat(auth)!: require TLS 1.3")?
+    let formatted: str = format_commit(c1)?
+    assert formatted == "feat(auth)!: require TLS 1.3"
+    let c2: Commit = parse_commit(formatted)?
+    assert c2.is_breaking()
+    assert c2.has_bang()
+    assert c2.breaking_description == .Some("require TLS 1.3")
+    assert c2 == c1
+}
+
+test "format_commit_crlf_and_trailing_newline_options" {
+    let c: Commit = parse_commit("fix(io): flush partial write\n\nBody text.\n\nRefs #7\nSigned-off-by: Bob")?
+    let opts: FormatOptions = FormatOptions {
+        line_ending: .CrLf,
+        trailing_newline: true,
+        blank_line_between_footers: true,
+    }
+    let out: str = format_commit_with(c, opts)?
+    assert out == "fix(io): flush partial write\r\n\r\nBody text.\r\n\r\nRefs #7\r\n\r\nSigned-off-by: Bob\r\n"
+
+    let reparsed: Commit = parse_commit(out)?
+    assert reparsed == c
+}
+
+test "format_commit_into_and_buffer_too_small" {
+    let c: Commit = parse_commit("perf(simd): accelerate footer scan\n\nReviewed-by: Ada\nCloses #108")?
+    let buf: [u8; 256] = [0u8; 256]
+    let written: u64 = format_commit_into(c, FormatOptions.default(), mut buf)?
+    let rendered: str = std.text.from_utf8_slice(buf[0u64..written])?
+    assert rendered == "perf(simd): accelerate footer scan\n\nReviewed-by: Ada\nCloses #108"
+
+    let tiny: [u8; 10] = [0u8; 10]
+    let err_kind: Option<ErrorKind> = try {
+        let _ = format_commit_into(c, FormatOptions.default(), mut tiny)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind),
+    }
+    assert err_kind == .Some(.BufferTooSmall)
+}
+
+test "format_commit_view_into_roundtrip_multiline_footer" {
+    let src: str = "chore(release): drop legacy flag\n\nBREAKING CHANGE: Line one of migration note.\n  Line two continues details.\n\nCo-authored-by: Pat <pat@example.org>"
+    let v: CommitView = parse_commit_view(src)?
+    let out: [u8; 512] = [0u8; 512]
+    let n: u64 = format_commit_view_into(v, src, FormatOptions.default(), mut out)?
+    let v2: CommitView = parse_commit_view(out[0u64..n])?
+
+    assert std.bytes.eq(v2.commit_type(out[0u64..n]), v.commit_type(src))
+    assert std.bytes.eq(v2.description(out[0u64..n]), v.description(src))
+    assert v2.is_breaking() == v.is_breaking()
+    assert v2.footer_count() == 2u64
+    let .Some(bd1) = v.breaking_description(src) else { assert false; return }
+    let .Some(bd2) = v2.breaking_description(out[0u64..n]) else { assert false; return }
+    assert std.bytes.eq(bd1, bd2)
+}
+
+test "commit_writer_builder_manual_and_from_view" {
+    let w: CommitWriter = CommitWriter.new()
+    w.write_header("feat", .Some("cli"), true, "add batch validator")
+    w.write_body("Validates commit streams from stdin or binary fixtures.")
+    w.write_footer("Reviewed-by", .ColonSpace, "Linus")
+    w.write_footer("Closes", .SpaceHash, "305")
+    let text: str = w.finish()?
+    assert text == "feat(cli)!: add batch validator\n\nValidates commit streams from stdin or binary fixtures.\n\nReviewed-by: Linus\nCloses #305"
+
+    let v: CommitView = parse_commit_view(text)?
+    let w2: CommitWriter = CommitWriter.new()
+    w2.write_commit_view(v, text)
+    let text2: str = w2.finish()?
+    assert text2 == text
+}
+
+test "render_changelog_grouped_sections_and_breaking" {
+    let commits: Vec<Commit> = [
+        parse_commit("feat(parser): add NUL-delimited stream reader")?,
+        parse_commit("fix(writer): preserve bang marker on roundtrip")?,
+        parse_commit("perf(simd): skip 32 bytes per step")?,
+        parse_commit("feat(api)!: change return type of parse_view\n\nBREAKING CHANGE: parse_view now returns a 52-byte Copy CommitView")?,
+        parse_commit("docs: document SemVer bump policies")?,
+        parse_commit("ci: add wasm32 gate")?,
+        parse_commit("chore: update lockfile")?,
+    ]
+    let md: str = render_changelog(commits.view_of())?
+    assert md.contains("### Breaking Changes\n\n- **api:** parse_view now returns a 52-byte Copy CommitView\n")
+    assert md.contains("### Features\n\n- **parser:** add NUL-delimited stream reader\n- **api:** change return type of parse_view\n")
+    assert md.contains("### Bug Fixes\n\n- **writer:** preserve bang marker on roundtrip\n")
+    assert md.contains("### Performance\n\n- **simd:** skip 32 bytes per step\n")
+    assert md.contains("### Documentation\n\n- document SemVer bump policies\n")
+    assert md.contains("### Build & CI\n\n- add wasm32 gate\n")
+    assert md.contains("### Tests & Chores\n\n- update lockfile\n")
+}
+
+test "render_changelog_with_title_bump_hint_and_hide_internal" {
+    let commits: Vec<Commit> = [
+        parse_commit("feat(core): support custom bump policy")?,
+        parse_commit("ci: tighten lint workflow")?,
+        parse_commit("chore: clean scratch files")?,
+    ]
+    let opts: ChangelogOptions = ChangelogOptions {
+        title: .Some("v0.2.0 (2026-12-31)"),
+        include_internal: false,
+        include_bump_hint: true,
+        bump_policy: BumpPolicy.strict_spec(),
+    }
+    let md: str = render_changelog_with(commits.view_of(), opts)?
+    assert md.starts_with("## v0.2.0 (2026-12-31)\n\n_SemVer bump: minor_\n")
+    assert md.contains("### Features")
+    assert !md.contains("### Build & CI")
+    assert !md.contains("### Tests & Chores")
+}
+
+test "commit_type_constants_and_classification" {
+    assert FEAT.kind() == .Feat
+    assert FIX.kind() == .Fix
+    assert BUILD.kind() == .Build
+    assert CHORE.kind() == .Chore
+    assert CI.kind() == .Ci
+    assert DOCS.kind() == .Docs
+    assert PERF.kind() == .Perf
+    assert REFACTOR.kind() == .Refactor
+    assert REVERT.kind() == .Revert
+    assert STYLE.kind() == .Style
+    assert TEST.kind() == .Test
+    assert CommitType.feat() == FEAT
+    assert CommitType.fix() == FIX
+    assert CommitType.build() == BUILD
+    assert CommitType.chore() == CHORE
+    assert CommitType.ci() == CI
+    assert CommitType.docs() == DOCS
+    assert CommitType.perf() == PERF
+    assert CommitType.refactor() == REFACTOR
+    assert CommitType.revert() == REVERT
+    assert CommitType.style() == STYLE
+    assert CommitType.test_type() == TEST
+    assert CommitTypeKind.Feat.as_str() == "feat"
+    assert CommitTypeKind.Custom.as_str() == "custom"
+}

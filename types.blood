@@ -1,0 +1,721 @@
+/// Semantic Conventional Commits v1.0.0 types (`CommitType`, `CommitTypeKind`,
+/// `Scope`, `FooterSeparator`, `FooterToken`, `Footer`, `Commit`), SIMD nibble
+/// lookup tables, and zero-allocation ASCII/Unicode whitespace & case-folding
+/// primitives.
+namespace git_conventional
+
+// ---------------------------------------------------------------------------
+// Canonical Commit Type Strings & Breaking Footer Tokens
+// ---------------------------------------------------------------------------
+
+pub const BREAKING_PHRASE: str = "BREAKING CHANGE"
+pub const BREAKING_HYPHEN: str = "BREAKING-CHANGE"
+
+pub const TYPE_FEAT: str = "feat"
+pub const TYPE_FIX: str = "fix"
+pub const TYPE_BUILD: str = "build"
+pub const TYPE_CHORE: str = "chore"
+pub const TYPE_CI: str = "ci"
+pub const TYPE_DOCS: str = "docs"
+pub const TYPE_PERF: str = "perf"
+pub const TYPE_REFACTOR: str = "refactor"
+pub const TYPE_REVERT: str = "revert"
+pub const TYPE_STYLE: str = "style"
+pub const TYPE_TEST: str = "test"
+
+/// Canonical `CommitType` constants matching Conventional Commits / Angular types.
+pub const FEAT: CommitType = CommitType { raw: TYPE_FEAT }
+pub const FIX: CommitType = CommitType { raw: TYPE_FIX }
+pub const BUILD: CommitType = CommitType { raw: TYPE_BUILD }
+pub const CHORE: CommitType = CommitType { raw: TYPE_CHORE }
+pub const CI: CommitType = CommitType { raw: TYPE_CI }
+pub const DOCS: CommitType = CommitType { raw: TYPE_DOCS }
+pub const PERF: CommitType = CommitType { raw: TYPE_PERF }
+pub const REFACTOR: CommitType = CommitType { raw: TYPE_REFACTOR }
+pub const REVERT: CommitType = CommitType { raw: TYPE_REVERT }
+pub const STYLE: CommitType = CommitType { raw: TYPE_STYLE }
+pub const TEST: CommitType = CommitType { raw: TYPE_TEST }
+
+// ---------------------------------------------------------------------------
+// SIMD Nibble Lookup Tables for `std.bytes.find_stop_nibble`
+//
+// A byte `b` stops iff `(lo[b & 0x0F] & hi[b >> 4]) != 0`.
+// High-nibble bit classes are strictly disjoint -> 0 false positives.
+// ---------------------------------------------------------------------------
+
+/// Stop set for `<type>` / `<token>` scanning:
+/// - bit 0x01: hi=0, lo in {9, 10, 11, 12, 13} (`\t`, `\n`, `\v`, `\f`, `\r`)
+/// - bit 0x02: hi=2, lo in {0, 1, 8, 9} (`' '`, `'!'`, `'('`, `')'`)
+/// - bit 0x04: hi=3, lo in {10} (`':'`)
+/// - bit 0x08: hi in {8..15}, lo in {0..15} (any non-ASCII byte `>= 0x80`)
+pub const TYPE_STOP_LO: [u8; 16] = [
+    0x0Au8, 0x0Au8, 0x08u8, 0x08u8,
+    0x08u8, 0x08u8, 0x08u8, 0x08u8,
+    0x0Au8, 0x0Bu8, 0x0Du8, 0x09u8,
+    0x09u8, 0x09u8, 0x08u8, 0x08u8,
+]
+
+pub const TYPE_STOP_HI: [u8; 16] = [
+    0x01u8, 0x00u8, 0x02u8, 0x04u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x08u8, 0x08u8, 0x08u8, 0x08u8,
+    0x08u8, 0x08u8, 0x08u8, 0x08u8,
+]
+
+/// Stop set for `<scope>` scanning:
+/// - bit 0x01: hi=0, lo in {10, 13} (`\n`, `\r`)
+/// - bit 0x02: hi=2, lo in {8, 9} (`'('`, `')'`)
+pub const SCOPE_STOP_LO: [u8; 16] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x02u8, 0x02u8, 0x01u8, 0x00u8,
+    0x00u8, 0x01u8, 0x00u8, 0x00u8,
+]
+
+pub const SCOPE_STOP_HI: [u8; 16] = [
+    0x01u8, 0x00u8, 0x02u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Whitespace & Case-Folding Helpers
+// ---------------------------------------------------------------------------
+
+/// Return `true` if `b` is ASCII whitespace (`\t`, `\n`, `\v`, `\f`, `\r`, `' '`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || (b >= 0x09u8 && b <= 0x0Du8)
+}
+
+/// Return `true` if `b` stops an ASCII `<type>` token (whitespace, `(`, `)`, `:`, `!`).
+@inline(always)
+pub fn is_ascii_type_stop(b: u8) -> bool {
+    b == 0x20u8
+        || b == 0x3Au8
+        || b == 0x21u8
+        || b == 0x28u8
+        || b == 0x29u8
+        || (b >= 0x09u8 && b <= 0x0Du8)
+}
+
+/// Return the UTF-8 byte length (1, 2, or 3) of a Unicode `White_Space` character
+/// starting at `data[pos..end]`, or `0` if `data[pos..end]` does not start with
+/// Unicode `White_Space` (exact match for Rust `char::is_whitespace`).
+@inline(always)
+pub fn ws_len_at(data: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return 0u64
+    }
+    let b0: u8 = data[pos]
+    if b0 < 0x80u8 {
+        return if b0 == 0x20u8 || (b0 >= 0x09u8 && b0 <= 0x0Du8) { 1u64 } else { 0u64 }
+    }
+    ws_len_at_non_ascii(data, pos, end, b0)
+}
+
+/// Slow path for non-ASCII Unicode `White_Space` code points (`U+0085`, `U+00A0`,
+/// `U+1680`, `U+2000..=U+200A`, `U+2028`, `U+2029`, `U+202F`, `U+205F`, `U+3000`).
+@inline
+priv fn ws_len_at_non_ascii(data: [u8], pos: u64, end: u64, b0: u8) -> u64 {
+    if b0 == 0xC2u8 {
+        if pos + 1u64 < end {
+            let b1: u8 = data[pos + 1u64]
+            if b1 == 0x85u8 || b1 == 0xA0u8 {
+                return 2u64
+            }
+        }
+        return 0u64
+    }
+    if pos + 2u64 >= end {
+        return 0u64
+    }
+    let b1: u8 = data[pos + 1u64]
+    let b2: u8 = data[pos + 2u64]
+    if b0 == 0xE1u8 {
+        if b1 == 0x9Au8 && b2 == 0x80u8 { 3u64 } else { 0u64 }
+    } else if b0 == 0xE2u8 {
+        if b1 == 0x80u8 {
+            if (b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8 {
+                3u64
+            } else {
+                0u64
+            }
+        } else if b1 == 0x81u8 && b2 == 0x9Fu8 {
+            3u64
+        } else {
+            0u64
+        }
+    } else if b0 == 0xE3u8 {
+        if b1 == 0x80u8 && b2 == 0x80u8 { 3u64 } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// Skip zero or more Unicode `White_Space` characters starting at `pos` within `end`.
+@inline
+pub fn skip_ws(data: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    while p < end {
+        let b: u8 = data[p]
+        if b == 0x20u8 || (b >= 0x09u8 && b <= 0x0Du8) {
+            p += 1u64
+        } else if b < 0x80u8 {
+            break
+        } else {
+            let w: u64 = ws_len_at_non_ascii(data, p, end, b)
+            if w == 0u64 {
+                break
+            }
+            p += w
+        }
+    }
+    p
+}
+
+/// Return the trimmed end index of `data[start..end]` with trailing Unicode `White_Space` removed
+/// (exact match for Rust `str::trim_end`).
+@inline
+pub fn trim_end_ws(data: [u8], start: u64, end: u64) -> u64 {
+    let e: u64 = end
+    while e > start {
+        let b: u8 = data[e - 1u64]
+        if b == 0x20u8 || (b >= 0x09u8 && b <= 0x0Du8) {
+            e -= 1u64
+        } else if b < 0x80u8 {
+            break
+        } else {
+            // Check 2-byte trailing Unicode whitespace (C2 85, C2 A0)
+            if e >= start + 2u64 && data[e - 2u64] == 0xC2u8 && (b == 0x85u8 || b == 0xA0u8) {
+                e -= 2u64
+            } else if e >= start + 3u64 {
+                let b0: u8 = data[e - 3u64]
+                let b1: u8 = data[e - 2u64]
+                let is_3ws: bool = (b0 == 0xE1u8 && b1 == 0x9Au8 && b == 0x80u8)
+                    || (b0 == 0xE2u8 && b1 == 0x80u8
+                        && ((b >= 0x80u8 && b <= 0x8Au8) || b == 0xA8u8 || b == 0xA9u8 || b == 0xAFu8))
+                    || (b0 == 0xE2u8 && b1 == 0x81u8 && b == 0x9Fu8)
+                    || (b0 == 0xE3u8 && b1 == 0x80u8 && b == 0x80u8)
+                if is_3ws {
+                    e -= 3u64
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    e
+}
+
+/// Return `true` when every character in `data[start..end]` is Unicode `White_Space`
+/// (exact match for Rust `line.trim().is_empty()`).
+@inline
+pub fn is_all_ws(data: [u8], start: u64, end: u64) -> bool {
+    skip_ws(data, start, end) == end
+}
+
+/// Fold an ASCII uppercase byte `A..=Z` to lowercase `a..=z`.
+@inline(always)
+pub fn ascii_to_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+/// Zero-allocation ASCII case-insensitive equality on two byte slices.
+@inline
+pub fn eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_to_lower(a[i]) != ascii_to_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Simple Unicode scalar lowercase folding for ASCII, Latin-1 Supplement (`U+00C0..U+00DE`),
+/// Latin Extended-A (`U+0100..U+017E`), Greek (`U+0391..U+03AB`), and Cyrillic (`U+0410..U+042F`).
+@inline
+priv fn fold_scalar(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        cp + 32u32
+    } else if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) {
+        cp + 32u32
+    } else if cp >= 0x0391u32 && cp <= 0x03ABu32 && cp != 0x03A2u32 {
+        cp + 32u32
+    } else if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+        cp + 32u32
+    } else {
+        cp
+    }
+}
+
+/// Decode one UTF-8 scalar from `bs[pos..]` without trapping on malformed bytes.
+@inline
+priv fn decode_utf8_step(bs: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = bs.len()
+    let b0: u8 = bs[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let b1: u8 = bs[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            return (cp, 2u64)
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let b1: u8 = bs[pos + 1u64]
+        let b2: u8 = bs[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            return (cp, 3u64)
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
+        let b1: u8 = bs[pos + 1u64]
+        let b2: u8 = bs[pos + 2u64]
+        let b3: u8 = bs[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            return (cp, 4u64)
+        }
+    }
+    (b0.to_u32(), 1u64)
+}
+
+/// Zero-allocation case-insensitive byte equality (ASCII fast path + Unicode folding fallback).
+pub fn eq_ignore_case_bytes(a: [u8], b: [u8]) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < na && ib < nb {
+        let ba: u8 = a[ia]
+        let bb: u8 = b[ib]
+        if ba < 0x80u8 && bb < 0x80u8 {
+            if ascii_to_lower(ba) != ascii_to_lower(bb) {
+                return false
+            }
+            ia += 1u64
+            ib += 1u64
+        } else {
+            let (ca, la): (u32, u64) = decode_utf8_step(a, ia)
+            let (cb, lb): (u32, u64) = decode_utf8_step(b, ib)
+            if fold_scalar(ca) != fold_scalar(cb) {
+                return false
+            }
+            ia += la
+            ib += lb
+        }
+    }
+    ia == na && ib == nb
+}
+
+/// Exact case-sensitive check for `"BREAKING CHANGE"` or `"BREAKING-CHANGE"` (15 bytes),
+/// matching Conventional Commits v1.0.0 Rule 16 and `git-conventional` `Commit::parse`.
+@inline
+pub fn is_breaking_token_exact(tok: [u8]) -> bool {
+    if tok.len() != 15u64 {
+        return false
+    }
+    std.bytes.eq(tok, BREAKING_PHRASE) || std.bytes.eq(tok, BREAKING_HYPHEN)
+}
+
+/// Case-insensitive check for `"BREAKING CHANGE"` or `"BREAKING-CHANGE"`,
+/// matching `git-conventional` `FooterToken::breaking()`.
+@inline
+pub fn is_breaking_token_ci(tok: [u8]) -> bool {
+    if tok.len() != 15u64 {
+        return false
+    }
+    eq_ignore_ascii_case(tok, BREAKING_PHRASE) || eq_ignore_ascii_case(tok, BREAKING_HYPHEN)
+}
+
+// ---------------------------------------------------------------------------
+// Semantic Commit Type Classification
+// ---------------------------------------------------------------------------
+
+/// Well-known Conventional Commits / Angular commit type classification.
+@derive(Copy, Eq, Show)
+pub enum CommitTypeKind {
+    /// New feature (`feat`, SemVer Minor).
+    Feat
+    /// Bug fix (`fix`, SemVer Patch).
+    Fix
+    /// Build system or external dependency changes (`build`).
+    Build
+    /// Maintenance / tooling tasks (`chore`).
+    Chore
+    /// Continuous integration config changes (`ci`).
+    Ci
+    /// Documentation-only changes (`docs`).
+    Docs
+    /// Performance improvements (`perf`).
+    Perf
+    /// Code restructuring without behavior change (`refactor`).
+    Refactor
+    /// Reverts a previous commit (`revert`).
+    Revert
+    /// Formatting / whitespace / code style (`style`).
+    Style
+    /// Adding or updating tests (`test`).
+    Test
+    /// Any other valid custom commit type.
+    Custom
+}
+
+/// Classify a raw commit type slice case-insensitively with 0 heap allocations.
+@inline
+pub fn classify_type_bytes(bs: [u8]) -> CommitTypeKind {
+    let n: u64 = bs.len()
+    if n == 2u64 {
+        if eq_ignore_ascii_case(bs, TYPE_CI) { return .Ci }
+        return .Custom
+    }
+    if n == 3u64 {
+        if eq_ignore_ascii_case(bs, TYPE_FIX) { return .Fix }
+        return .Custom
+    }
+    if n == 4u64 {
+        if eq_ignore_ascii_case(bs, TYPE_FEAT) { return .Feat }
+        if eq_ignore_ascii_case(bs, TYPE_DOCS) { return .Docs }
+        if eq_ignore_ascii_case(bs, TYPE_PERF) { return .Perf }
+        if eq_ignore_ascii_case(bs, TYPE_TEST) { return .Test }
+        return .Custom
+    }
+    if n == 5u64 {
+        if eq_ignore_ascii_case(bs, TYPE_BUILD) { return .Build }
+        if eq_ignore_ascii_case(bs, TYPE_CHORE) { return .Chore }
+        if eq_ignore_ascii_case(bs, TYPE_STYLE) { return .Style }
+        return .Custom
+    }
+    if n == 6u64 {
+        if eq_ignore_ascii_case(bs, TYPE_REVERT) { return .Revert }
+        return .Custom
+    }
+    if n == 8u64 {
+        if eq_ignore_ascii_case(bs, TYPE_REFACTOR) { return .Refactor }
+        return .Custom
+    }
+    .Custom
+}
+
+/// Canonical lowercase name of a well-known [[CommitTypeKind]] (`"custom"` for `.Custom`).
+pub fn CommitTypeKind.as_str(k: CommitTypeKind) -> str {
+    match k {
+        .Feat => TYPE_FEAT,
+        .Fix => TYPE_FIX,
+        .Build => TYPE_BUILD,
+        .Chore => TYPE_CHORE,
+        .Ci => TYPE_CI,
+        .Docs => TYPE_DOCS,
+        .Perf => TYPE_PERF,
+        .Refactor => TYPE_REFACTOR,
+        .Revert => TYPE_REVERT,
+        .Style => TYPE_STYLE,
+        .Test => TYPE_TEST,
+        .Custom => "custom",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned Semantic Wrapper Types (`CommitType`, `Scope`, `FooterToken`, `Footer`, `Commit`)
+// ---------------------------------------------------------------------------
+
+/// Owned commit type preserving its original casing while comparing case-insensitively.
+@derive(Show)
+pub struct CommitType {
+    pub raw: str
+}
+
+impl std.Eq for CommitType {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        eq_ignore_case_bytes(a.raw, b.raw)
+    }
+}
+
+/// Construct a [[CommitType]] without re-validating its grammar.
+@inline
+pub fn CommitType.new_unchecked(raw: str) -> CommitType {
+    CommitType { raw: raw.clone() }
+}
+
+/// Parse and validate a standalone commit type string.
+pub fn CommitType.parse(input: str) -> CommitType fails { ParseError } {
+    if !validate_type(input) {
+        fail ParseError.with_span(.MissingType, Range.new(0u64, input.len()), 1u64)
+    }
+    CommitType { raw: input.clone() }
+}
+
+/// Canonical `feat` commit type.
+@inline
+pub fn CommitType.feat() -> CommitType { CommitType { raw: TYPE_FEAT } }
+/// Canonical `fix` commit type.
+@inline
+pub fn CommitType.fix() -> CommitType { CommitType { raw: TYPE_FIX } }
+/// Canonical `build` commit type.
+@inline
+pub fn CommitType.build() -> CommitType { CommitType { raw: TYPE_BUILD } }
+/// Canonical `chore` commit type.
+@inline
+pub fn CommitType.chore() -> CommitType { CommitType { raw: TYPE_CHORE } }
+/// Canonical `ci` commit type.
+@inline
+pub fn CommitType.ci() -> CommitType { CommitType { raw: TYPE_CI } }
+/// Canonical `docs` commit type.
+@inline
+pub fn CommitType.docs() -> CommitType { CommitType { raw: TYPE_DOCS } }
+/// Canonical `perf` commit type.
+@inline
+pub fn CommitType.perf() -> CommitType { CommitType { raw: TYPE_PERF } }
+/// Canonical `refactor` commit type.
+@inline
+pub fn CommitType.refactor() -> CommitType { CommitType { raw: TYPE_REFACTOR } }
+/// Canonical `revert` commit type.
+@inline
+pub fn CommitType.revert() -> CommitType { CommitType { raw: TYPE_REVERT } }
+/// Canonical `style` commit type.
+@inline
+pub fn CommitType.style() -> CommitType { CommitType { raw: TYPE_STYLE } }
+/// Canonical `test` commit type.
+@inline
+pub fn CommitType.test_type() -> CommitType { CommitType { raw: TYPE_TEST } }
+
+/// Return the underlying commit type string.
+@inline
+pub fn CommitType.as_str(t: CommitType) -> view str from { t } {
+    t.raw
+}
+
+/// Classify this commit type into its [[CommitTypeKind]].
+@inline
+pub fn CommitType.kind(t: CommitType) -> CommitTypeKind {
+    classify_type_bytes(t.raw)
+}
+
+/// Case-insensitive comparison against a raw string literal.
+@inline
+pub fn CommitType.eq_str(t: CommitType, s: str) -> bool {
+    eq_ignore_case_bytes(t.raw, s)
+}
+
+/// Owned commit scope preserving original casing while comparing case-insensitively.
+@derive(Show)
+pub struct Scope {
+    pub raw: str
+}
+
+impl std.Eq for Scope {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        eq_ignore_case_bytes(a.raw, b.raw)
+    }
+}
+
+/// Construct a [[Scope]] without re-validating its grammar.
+@inline
+pub fn Scope.new_unchecked(raw: str) -> Scope {
+    Scope { raw: raw.clone() }
+}
+
+/// Parse and validate a standalone scope string.
+pub fn Scope.parse(input: str) -> Scope fails { ParseError } {
+    if !validate_scope(input) {
+        fail ParseError.with_span(.InvalidScope, Range.new(0u64, input.len()), 1u64)
+    }
+    Scope { raw: input.clone() }
+}
+
+/// Return the underlying scope string.
+@inline
+pub fn Scope.as_str(s: Scope) -> view str from { s } {
+    s.raw
+}
+
+/// Case-insensitive comparison against a raw string literal.
+@inline
+pub fn Scope.eq_str(s: Scope, other: str) -> bool {
+    eq_ignore_case_bytes(s.raw, other)
+}
+
+/// Separator between a footer token and its value (`": "` / `":"` vs `" #"`).
+@derive(Copy, Eq, Show)
+pub enum FooterSeparator {
+    /// Colon separator (`": "` in canonical formatting, `":"` in trailer grammar).
+    ColonSpace
+    /// Space-hash reference separator (`" #"`).
+    SpaceHash
+}
+
+/// Canonical formatted representation (`": "` for `ColonSpace`, `" #"` for `SpaceHash`).
+@inline
+pub fn FooterSeparator.as_str(sep: FooterSeparator) -> str {
+    match sep {
+        .ColonSpace => ": ",
+        .SpaceHash => " #",
+    }
+}
+
+/// Raw grammar separator token (`":"` for `ColonSpace`, `" #"` for `SpaceHash`),
+/// matching upstream `git-conventional`'s `FooterSeparator::as_str()`.
+@inline
+pub fn FooterSeparator.as_raw_str(sep: FooterSeparator) -> str {
+    match sep {
+        .ColonSpace => ":",
+        .SpaceHash => " #",
+    }
+}
+
+/// Parse a footer separator (`":"`, `": "`, or `" #"`).
+pub fn FooterSeparator.parse(sep: str) -> FooterSeparator fails { ParseError } {
+    if sep == ":" || sep == ": " {
+        .ColonSpace
+    } else if sep == " #" {
+        .SpaceHash
+    } else {
+        fail ParseError.with_span(.InvalidFooter, Range.new(0u64, sep.len()), 1u64)
+    }
+}
+
+/// Owned footer token preserving original casing while comparing case-insensitively.
+@derive(Show)
+pub struct FooterToken {
+    pub raw: str
+}
+
+impl std.Eq for FooterToken {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        eq_ignore_case_bytes(a.raw, b.raw)
+    }
+}
+
+/// Construct a [[FooterToken]] without re-validating its grammar.
+@inline
+pub fn FooterToken.new_unchecked(raw: str) -> FooterToken {
+    FooterToken { raw: raw.clone() }
+}
+
+/// Parse and validate a standalone footer token (`"BREAKING CHANGE"` or valid `<type>`).
+pub fn FooterToken.parse(input: str) -> FooterToken fails { ParseError } {
+    if !validate_footer_token(input) {
+        fail ParseError.with_span(.InvalidFooter, Range.new(0u64, input.len()), 1u64)
+    }
+    FooterToken { raw: input.clone() }
+}
+
+/// Return the underlying footer token string.
+@inline
+pub fn FooterToken.as_str(t: FooterToken) -> view str from { t } {
+    t.raw
+}
+
+/// Return `true` when this token signals a breaking change (case-insensitive, matching
+/// upstream `git-conventional` `FooterToken::breaking()`).
+@inline
+pub fn FooterToken.is_breaking(t: FooterToken) -> bool {
+    is_breaking_token_ci(t.raw)
+}
+
+/// Return `true` when this token is exact uppercase `"BREAKING CHANGE"` or `"BREAKING-CHANGE"`.
+@inline
+pub fn FooterToken.is_breaking_exact(t: FooterToken) -> bool {
+    is_breaking_token_exact(t.raw)
+}
+
+/// Case-insensitive comparison against a raw string literal.
+@inline
+pub fn FooterToken.eq_str(t: FooterToken, s: str) -> bool {
+    eq_ignore_case_bytes(t.raw, s)
+}
+
+/// A parsed owned Git trailer / Conventional Commit footer.
+@derive(Eq, Show)
+pub struct Footer {
+    pub token: FooterToken
+    pub separator: FooterSeparator
+    pub value: str
+}
+
+/// Construct a [[Footer]] from validated components.
+@inline
+pub fn Footer.new(token: FooterToken, separator: FooterSeparator, value: str) -> Footer {
+    Footer {
+        token: token.clone(),
+        separator: separator,
+        value: value.clone(),
+    }
+}
+
+/// Return `true` when this footer's token signals a breaking change.
+@inline
+pub fn Footer.is_breaking(f: Footer) -> bool {
+    f.token.is_breaking()
+}
+
+/// A parsed owned Conventional Commit v1.0.0 message.
+@derive(Eq, Show)
+pub struct Commit {
+    pub commit_type: CommitType
+    pub scope: Option<Scope>
+    pub bang: bool
+    pub description: str
+    pub body: Option<str>
+    pub breaking: bool
+    pub breaking_description: Option<str>
+    pub footers: Vec<Footer>
+}
+
+/// Return the [[CommitTypeKind]] of `c`.
+@inline
+pub fn Commit.type_kind(c: Commit) -> CommitTypeKind {
+    c.commit_type.kind()
+}
+
+/// Return `true` if `c` indicates a breaking change (via `!` or a `BREAKING CHANGE` / `BREAKING-CHANGE` footer).
+@inline
+pub fn Commit.is_breaking(c: Commit) -> bool {
+    c.breaking
+}
+
+/// Return `true` if the commit header explicitly included `!`.
+@inline
+pub fn Commit.has_bang(c: Commit) -> bool {
+    c.bang
+}
+
+/// Return the number of footers on `c`.
+@inline
+pub fn Commit.footer_count(c: Commit) -> u64 {
+    c.footers.len()
+}
+
+/// Find the first footer matching `token` case-insensitively and return a borrowed view of it.
+pub fn Commit.find_footer(c: Commit, token: str) -> Option<view Footer> from { c } {
+    let i: u64 = 0u64
+    let n: u64 = c.footers.len()
+    while i < n {
+        if c.footers.get_view(i) is .Some(fv) {
+            if fv.token.eq_str(token) {
+                return .Some(fv)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}

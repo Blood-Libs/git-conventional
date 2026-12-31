@@ -1,0 +1,476 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `parse_commit_view`,
+/// `CommitView`, `FooterIter`, `LengthPrefixedCommitIter`, `DelimitedCommitIter`,
+/// `compute_bump_from_stream`, `format_commit_view_into`, and `format_commit_into`,
+/// plus `std.Tape` property tests and arbitrary-byte zero-trap fuzzing.
+namespace git_conventional
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_parse_and_fold(msg: [u8]) -> (u64, u64, bool, BumpLevel) fails { ParseError } {
+    let v: CommitView = parse_commit_view(msg)?
+    let h: u64 = FNV_OFFSET
+    h = fnv_bytes(h, v.commit_type(msg))
+    if v.scope(msg) is .Some(sc) {
+        h = fnv_mix(h, 1u64)
+        h = fnv_bytes(h, sc)
+    } else {
+        h = fnv_mix(h, 0u64)
+    }
+    h = fnv_mix(h, if v.is_breaking() { 1u64 } else { 0u64 })
+    h = fnv_bytes(h, v.description(msg))
+    if v.body(msg) is .Some(b) {
+        h = fnv_mix(h, 1u64)
+        h = fnv_bytes(h, b)
+    } else {
+        h = fnv_mix(h, 0u64)
+    }
+    let count: u64 = 0u64
+    let it: FooterIter = v.footers()
+    loop {
+        let .Some(fv) = it.next(msg) else { break }
+        count += 1u64
+        h = fnv_bytes(h, fv.token(msg))
+        h = fnv_mix(h, if fv.separator == .ColonSpace { 1u64 } else { 2u64 })
+        h = fnv_bytes(h, fv.value(msg))
+    }
+    if v.breaking_description(msg) is .Some(bd) {
+        h = fnv_mix(h, 1u64)
+        h = fnv_bytes(h, bd)
+    } else {
+        h = fnv_mix(h, 0u64)
+    }
+    (h, count, v.is_breaking(), v.bump_level(msg))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_stream_scan(lp_data: [u8], nul_data: [u8]) -> (StreamBumpSummary, u64) fails { ParseError } {
+    let summary: StreamBumpSummary = compute_bump_from_stream(lp_data, BumpPolicy.strict_spec())?
+    let it: DelimitedCommitIter = DelimitedCommitIter.nul()
+    let nul_valid: u64 = 0u64
+    loop {
+        let .Some(entry) = it.next(nul_data) else { break }
+        if entry is .Valid { .. } {
+            nul_valid += 1u64
+        }
+    }
+    (summary, nul_valid)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_format_view_roundtrip(src: [u8]) -> bool fails { ParseError } {
+    let v1: CommitView = parse_commit_view(src)?
+    let out: [u8; 1024] = [0u8; 1024]
+    let n: u64 = format_commit_view_into(v1, src, FormatOptions.default(), mut out)?
+    let slice: [u8] = out[0u64..n]
+    let v2: CommitView = parse_commit_view(slice)?
+    if !std.bytes.eq(v1.commit_type(src), v2.commit_type(slice)) {
+        return false
+    }
+    if !std.bytes.eq(v1.description(src), v2.description(slice)) {
+        return false
+    }
+    if v1.is_breaking() != v2.is_breaking() || v1.footer_count() != v2.footer_count() {
+        return false
+    }
+    let it1: FooterIter = v1.footers()
+    let it2: FooterIter = v2.footers()
+    loop {
+        let f1: Option<FooterView> = it1.next(src)
+        let f2: Option<FooterView> = it2.next(slice)
+        match f1 {
+            .None => return f2 is .None,
+            .Some(a) => {
+                let .Some(b) = f2 else { return false }
+                if a.separator != b.separator
+                    || !std.bytes.eq(a.token(src), b.token(slice))
+                    || !std.bytes.eq(a.value(src), b.value(slice))
+                {
+                    return false
+                }
+            },
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_format_owned_commit(c: Commit) -> u64 fails { ParseError } {
+    let out: [u8; 1024] = [0u8; 1024]
+    format_commit_into(c, FormatOptions.default(), mut out)?
+}
+
+test "budget_zero_alloc_commit_view_and_footer_iter" {
+    let msg: str = "feat(engine/wal)!: compact snapshots with SIMD checksums\r\n\r\nParagraph one of the commit body.\r\n\r\nParagraph two with details.\r\n\r\nReviewed-by: Ada Lovelace <ada@example.org>\r\nBREAKING CHANGE: Snapshot header magic changed to V3.\r\n  Run `migrate --v3` before upgrading.\r\nRefs #9012\r\n"
+    let (h, fcount, breaking, bump): (u64, u64, bool, BumpLevel) = zero_alloc_parse_and_fold(msg)?
+    assert h != 0u64
+    assert fcount == 3u64
+    assert breaking
+    assert bump == .Major
+}
+
+test "budget_zero_alloc_batch_streams_and_bump" {
+    let msgs: [str; 4] = [
+        "feat(http): add streaming decoder\n\nRefs #10",
+        "Merge remote-tracking branch 'origin/main'",
+        "fix(tls): check expiry before handshake",
+        "docs(readme): update install snippet",
+    ]
+    let lp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let nul: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        lp.push_u32_le(msgs[i].len().to_u32())
+        lp.push_str(msgs[i])
+        nul.push_str(msgs[i])
+        if i + 1u64 < 4u64 {
+            nul.push_byte(0x00u8)
+        }
+        i += 1u64
+    }
+    let (summary, nul_valid): (StreamBumpSummary, u64) = zero_alloc_stream_scan(lp.view_of(), nul.view_of())?
+    assert summary.valid_count == 3u64
+    assert summary.invalid_count == 1u64
+    assert summary.bump == .Minor
+    assert nul_valid == 3u64
+}
+
+test "budget_zero_alloc_format_commit_into_and_view_into" {
+    let msg: str = "feat(core)!: overhaul scheduler queue layout\n\nImproves tail latency across high-contention workloads.\n\nBREAKING CHANGE: SchedulerConfig::capacity now takes a power-of-two u64.\n  Values not divisible by 2 are rejected at init time.\nReviewed-by: Grace Hopper <grace@example.org>\nCloses #771"
+    assert zero_alloc_format_view_roundtrip(msg)?
+
+    // Build owned Commit BEFORE entering the `@budget(max_heap_allocs: 0)` formatter
+    let owned: Commit = parse_commit(msg)?
+    let written: u64 = zero_alloc_format_owned_commit(owned)?
+    assert written > 100u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Round-Trip & Differential Tests
+// ---------------------------------------------------------------------------
+
+priv fn gen_commit_message(mut t: std.Tape) -> str fails { std.Malformed } {
+    let types: [str; 12] = [
+        "feat", "fix", "perf", "refactor", "docs", "chore",
+        "ci", "build", "test", "style", "revert", "FEAT",
+    ]
+    let scopes: [str; 6] = ["core", "net/http", "cli parser", "x86_64", "api-v2", "i18n/pt"]
+    let descs: [str; 5] = [
+        "add streaming zero-copy parser",
+        "fix edge case with CRLF (#42)",
+        "reduce stack footprint by 40%",
+        "suporte a texto UTF-8 🚀",
+        "handle folded multi-line trailers",
+    ]
+    let body_paras: [str; 4] = [
+        "This paragraph explains the design rationale clearly.",
+        "    indented code sample: let x = 1",
+        "Line one of paragraph.\nNOT-A-FOOTER: still inside the paragraph.\nLine three.",
+        "Unicode body with café, 日本語, and 💃🏽.",
+    ]
+    let footer_tokens: [str; 6] = [
+        "Reviewed-by", "Signed-off-by", "Co-authored-by",
+        "Refs", "Closes", "BREAKING CHANGE",
+    ]
+    let footer_vals: [str; 4] = [
+        "Alice <alice@example.org>",
+        "1234",
+        "First line of folded footer.\n  Second line indented.",
+        "drop deprecated flag from v1 API",
+    ]
+
+    let eol: str = if t.pick(2u64) == 0u64 { "\n" } else { "\r\n" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(types[t.pick(12u64)])
+    if t.pick(3u64) != 0u64 {
+        b.push_byte(0x28u8)
+        b.push_str(scopes[t.pick(6u64)])
+        b.push_byte(0x29u8)
+    }
+    if t.pick(5u64) == 0u64 {
+        b.push_byte(0x21u8)
+    }
+    b.push_str(": ")
+    b.push_str(descs[t.pick(5u64)])
+
+    let nparas: u64 = t.pick(3u64)
+    if nparas > 0u64 {
+        b.push_str(eol)
+        b.push_str(eol)
+        let p: u64 = 0u64
+        while p < nparas {
+            if p > 0u64 {
+                b.push_str(eol)
+                b.push_str(eol)
+            }
+            b.push_str(body_paras[t.pick(4u64)])
+            p += 1u64
+        }
+    }
+
+    let nfooters: u64 = t.pick(4u64)
+    if nfooters > 0u64 {
+        b.push_str(eol)
+        b.push_str(eol)
+        let f: u64 = 0u64
+        while f < nfooters {
+            if f > 0u64 {
+                b.push_str(eol)
+                if t.pick(2u64) == 0u64 {
+                    b.push_str(eol)
+                }
+            }
+            let tidx: u64 = t.pick(6u64)
+            let tok: str = footer_tokens[tidx]
+            b.push_str(tok)
+            if tidx == 3u64 || tidx == 4u64 {
+                b.push_str(" #")
+                b.push_str("409")
+            } else {
+                b.push_str(": ")
+                b.push_str(footer_vals[t.pick(4u64)])
+            }
+            f += 1u64
+        }
+    }
+
+    let trailing: u64 = t.pick(3u64)
+    let k: u64 = 0u64
+    while k < trailing {
+        b.push_str(eol)
+        k += 1u64
+    }
+    b.to_str()?
+}
+
+test "prop_writer_parser_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: str = gen_commit_message(mut t)?
+        let c1: Commit = parse_commit(raw)?
+        let opts: FormatOptions = FormatOptions {
+            line_ending: if t.pick(2u64) == 0u64 { .Lf } else { .CrLf },
+            trailing_newline: t.pick(2u64) == 0u64,
+            blank_line_between_footers: t.pick(2u64) == 0u64,
+        }
+        let formatted: str = format_commit_with(c1, opts)?
+        let c2: Commit = parse_commit(formatted)?
+        assert c2 == c1
+        assert c2.bump_level() == c1.bump_level()
+    }
+}
+
+test "prop_view_equals_owned_differential" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: str = gen_commit_message(mut t)?
+        let v: CommitView = parse_commit_view(raw)?
+        let c: Commit = parse_commit(raw)?
+
+        assert std.bytes.eq(v.commit_type(raw), c.commit_type.raw)
+        assert v.type_kind(raw) == c.type_kind()
+        assert v.has_bang() == c.has_bang()
+        assert v.is_breaking() == c.is_breaking()
+        assert v.bump_level(raw) == c.bump_level()
+        assert std.bytes.eq(v.description(raw), c.description)
+
+        match v.scope(raw) {
+            .None => assert c.scope is .None,
+            .Some(vs) => {
+                let .Some(cs) = c.scope else { assert false; return }
+                assert std.bytes.eq(vs, cs.raw)
+            },
+        }
+        match v.body(raw) {
+            .None => assert c.body is .None,
+            .Some(vb) => {
+                let .Some(cb) = c.body else { assert false; return }
+                assert std.bytes.eq(vb, cb)
+            },
+        }
+        match v.breaking_description(raw) {
+            .None => assert c.breaking_description is .None,
+            .Some(vbd) => {
+                let .Some(cbd) = c.breaking_description else { assert false; return }
+                assert std.bytes.eq(vbd, cbd)
+            },
+        }
+
+        assert v.footer_count() == c.footers.len()
+        let it: FooterIter = v.footers()
+        let idx: u64 = 0u64
+        loop {
+            let .Some(fv) = it.next(raw) else { break }
+            assert idx < c.footers.len()
+            assert std.bytes.eq(fv.token(raw), c.footers[idx].token.raw)
+            assert fv.separator == c.footers[idx].separator
+            assert std.bytes.eq(fv.value(raw), c.footers[idx].value)
+            idx += 1u64
+        }
+        assert idx == c.footers.len()
+    }
+}
+
+test "prop_bump_monotonicity_and_commutativity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pool: [str; 8] = [
+        "docs: guide",
+        "chore: tidy",
+        "fix: bug",
+        "perf: fast",
+        "feat: new",
+        "refactor!: break",
+        "ci: runner",
+        "fix: patch\n\nBREAKING CHANGE: abi",
+    ]
+    for _ in 0u64..20u64 {
+        let a: Vec<Commit> = []
+        let b: Vec<Commit> = []
+        let ab: Vec<Commit> = []
+        let ba: Vec<Commit> = []
+        let na: u64 = t.pick(5u64)
+        let nb: u64 = t.pick(5u64)
+        let i: u64 = 0u64
+        while i < na {
+            let c: Commit = parse_commit(pool[t.pick(8u64)])?
+            a.push(c.clone())
+            ab.push(move c)
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < nb {
+            let c: Commit = parse_commit(pool[t.pick(8u64)])?
+            b.push(c.clone())
+            ab.push(c.clone())
+            ba.push(move c)
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < a.len() {
+            ba.push(a[k].clone())
+            k += 1u64
+        }
+        let expected: BumpLevel = BumpLevel.max(compute_bump(a.view_of()), compute_bump(b.view_of()))
+        assert compute_bump(ab.view_of()) == expected
+        assert compute_bump(ba.view_of()) == expected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Arbitrary-Byte & Unicode Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let interesting: [u8; 16] = [
+        0x3Au8, 0x28u8, 0x29u8, 0x21u8,
+        0x23u8, 0x20u8, 0x0Au8, 0x0Du8,
+        0x09u8, 0x00u8, 0x42u8, 0x2Du8,
+        0xC2u8, 0xA0u8, 0xE3u8, 0xFFu8,
+    ]
+    for _ in 0u64..32u64 {
+        let len: u64 = t.pick(128u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        let i: u64 = 0u64
+        while i < len {
+            if t.pick(2u64) == 0u64 {
+                buf.push_byte(interesting[t.pick(16u64)])
+            } else {
+                buf.push_byte(t.pick(256u64).to_u8())
+            }
+            i += 1u64
+        }
+        let data: [u8] = buf.view_of()
+
+        // Must never trap on arbitrary bytes (including invalid UTF-8)
+        let view_res: Option<CommitView> = try {
+            .Some(parse_commit_view(data)?)
+        } catch {
+            ParseError { .. } => .None,
+        }
+        if view_res is .Some(v) {
+            let it: FooterIter = v.footers()
+            let counted: u64 = 0u64
+            loop {
+                let .Some(_) = it.next(data) else { break }
+                counted += 1u64
+            }
+            assert counted == v.footer_count()
+        }
+
+        let _ = try { parse_commit_bytes(data)? } catch { ParseError { .. } => Commit {
+            commit_type: CHORE,
+            scope: .None,
+            bang: false,
+            description: "",
+            body: .None,
+            breaking: false,
+            breaking_description: .None,
+            footers: [],
+        } }
+
+        let dit: DelimitedCommitIter = DelimitedCommitIter.nul()
+        let records: u64 = 0u64
+        loop {
+            let .Some(_) = dit.next(data) else { break }
+            records += 1u64
+        }
+        assert records <= len + 1u64
+    }
+}
+
+test "fuzz_unicode_whitespace_and_grammar_tokens_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pieces: [str; 16] = [
+        "feat", "BREAKING CHANGE", "BREAKING-CHANGE", "(", ")", "!", ":",
+        " #", " ", "\t", "\n", "\r\n", "\r", "\u{00A0}", "\u{2003}", "\u{3000}",
+    ]
+    let total_checked: u64 = 0u64
+    for _ in 0u64..32u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let count: u64 = t.pick(20u64)
+        let i: u64 = 0u64
+        while i < count {
+            b.push_str(pieces[t.pick(16u64)])
+            i += 1u64
+        }
+        let s: str = b.to_str()?
+        let res: Option<CommitView> = try {
+            .Some(parse_commit_view(s)?)
+        } catch {
+            ParseError { .. } => .None,
+        }
+        if res is .Some(v) {
+            // Every accepted CommitView must also convert cleanly to owned Commit
+            let owned: Commit = v.to_owned(s)?
+            assert owned.footers.len() == v.footer_count()
+            assert owned.is_breaking() == v.is_breaking()
+        }
+        total_checked += 1u64
+    }
+    assert total_checked == 32u64
+}
