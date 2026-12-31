@@ -1,7 +1,7 @@
 # `git_conventional` — Pure Blood Zero-Alloc Conventional Commits v1.0.0 Parser, Validator & Formatter
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/git-conventional@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/git-conventional@v0.1.0 --name git_conventional` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, sans-I/O, zero-allocation **Conventional Commits v1.0.0** parser, validator, SemVer
@@ -161,6 +161,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `git-conventional` 1.1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`5892147084360185247`), ABBA interleaving, and `5×` liveness gates. Full harness and all 237 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 232-git-conventional Benchmark Workload (Conventional Commits v1.0.0 Batch Stream Parser)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.318 ms/call | 0.714 ms/call | **Blood 2.25× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1896 KiB | 2224 KiB | -15% |
+| **Native ELF binary** (stripped release) | 161.6 KiB | 316.9 KiB | -49% |
+| **Release build time** (cold) | 2.2s | 3.9s | 1.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.366 ms/call | 0.995 ms/call | **Blood 2.72× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 19.7 KiB / **7.3 KiB** | 45.5 KiB / 18.4 KiB | -60% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 11.9 KiB / **5.7 KiB** | 40.3 KiB / 18.6 KiB | -69% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=43 executed=43 passed=43 failed=0 skipped=0 refused=0` (0.97s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.25× faster natively** (`0.318 ms` vs `0.714 ms`) and **Blood is 2.72× faster in WASM32** (-69% `Oz` gz), with `0 unsafe`, `caps: []`, -49% native ELF, and -15% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
